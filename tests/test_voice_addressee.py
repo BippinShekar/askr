@@ -32,6 +32,7 @@ def test_always_on_acts_without_wake_word_when_meant_for_it(tmp_path):
     loop, talker, speaker, _ = _loop(tmp_path, "run the tests", Reply("", "Run the tests."))
     calls = []
     loop.addressee = Addressee(post=_yes_no("yes", calls), clock=loop.clock)
+    loop.always_on = True
     from unittest.mock import patch
     with patch.object(loop, "deliver", return_value="typed into its terminal") as deliver:
         loop.handle_utterance(b"a")
@@ -41,6 +42,7 @@ def test_always_on_acts_without_wake_word_when_meant_for_it(tmp_path):
 def test_always_on_ignores_background(tmp_path):
     loop, talker, speaker, _ = _loop(tmp_path, "and that's how you make the perfect pasta", Reply("x", "y"))
     loop.addressee = Addressee(post=_yes_no("no", []), clock=loop.clock)
+    loop.always_on = True
     loop.handle_utterance(b"a")
     assert talker.seen == [] and speaker.said == []
 
@@ -50,3 +52,25 @@ def test_wake_word_skips_the_check(tmp_path):
     loop.addressee = Addressee(post=lambda *a: (_ for _ in ()).throw(AssertionError("no check")), clock=loop.clock)
     loop.handle_utterance(b"a")
     assert talker.seen[0][0] == "what's it doing"
+
+
+def test_wake_mode_checks_follow_up_lines_for_chatter(tmp_path):
+    loop, talker, speaker, _ = _loop(tmp_path, "askr what's it doing", Reply("Running tests."))
+    answers = ["no"]
+    loop.addressee = Addressee(post=lambda body, *a: {"content": [{"type": "text", "text": answers[0]}]},
+                               clock=loop.clock)
+    loop.handle_utterance(b"a")                       # wake word: no check
+    loop.transcriber.text = "dude did you see the game last night"
+    loop.handle_utterance(b"a")                       # in the window, but chatter
+    assert [u for u, _ in talker.seen] == ["what's it doing"]
+    answers[0] = "yes"
+    loop.transcriber.text = "and is lint passing"
+    loop.handle_utterance(b"a")                       # in the window, for askr
+    assert [u for u, _ in talker.seen] == ["what's it doing", "and is lint passing"]
+
+
+def test_wake_mode_ignores_lines_without_wake_word(tmp_path):
+    loop, talker, speaker, _ = _loop(tmp_path, "run the tests", Reply("x", "y"))
+    loop.addressee = Addressee(post=lambda *a: (_ for _ in ()).throw(AssertionError("no check")), clock=loop.clock)
+    loop.handle_utterance(b"a")
+    assert talker.seen == []

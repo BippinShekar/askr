@@ -58,7 +58,7 @@ class _NullDisplay:
 class VoiceLoop:
     def __init__(self, project_path: str, listener, transcriber, talker, speaker,
                  session_id: str = "", display=None, clock=time.time, resolve=None,
-                 ptt_state=None, mic_off=None, agent=None, addressee=None):
+                 ptt_state=None, mic_off=None, agent=None, addressee=None, always_on=False):
         self.project_path = project_path
         self.listener = listener
         self.transcriber = transcriber
@@ -75,7 +75,8 @@ class VoiceLoop:
         self.tasks = tasks.Tasks()
         self._last_spoke = 0.0
         self._last_said = ""
-        self.addressee = addressee  # set = always-on listening (askr/voice/addressee.py)
+        self.addressee = addressee  # "was that for me?" check (askr/voice/addressee.py)
+        self.always_on = always_on  # no wake word: every line goes through the check
         self._permission = None  # the permission prompt a spoken "yes" would answer
         self._pending_action = None  # a shell/AppleScript run waiting for the user's OK
         self._menu_open = False
@@ -161,12 +162,23 @@ class VoiceLoop:
                 self.display.line("error", f"  couldn't write to Notes: {text}")
             return
         in_conversation = self.gate.is_open(self.clock())
+        woke = self.gate.match(text) is not None
         command = self.gate.accept(text, self.clock())
-        if command is None and self.gate.match(text) is not None:
+        if command is None and woke:
             self.speaker_cue()
             self.display.line("you", f"{self.gate.word} — listening, go ahead   (heard: {text})")
             return
-        if command is None and self.addressee is not None:
+        if command is not None and not woke and self.addressee is not None:
+            # Inside the follow-up window, without the wake word. Found 2026-11-25:
+            # taking every line here acted on the user chatting with someone else
+            # right after askr spoke. Same quick check as always-on, judged against
+            # what askr just said ("Want me to…?" -> "yeah go ahead" counts).
+            recent = self._last_said if self.clock() - self._last_spoke < 60 else ""
+            why = self.addressee.worth_checking(text)
+            if why or not self.addressee.is_for_askr(text, recent):
+                self.display.line("ignored", f"  heard: {text}   ← {why or 'chatter, not for askr'}")
+                return
+        if command is None and self.addressee is not None and self.always_on:
             # Always-on: no wake word, the model decides if it was meant for askr.
             why = self.addressee.worth_checking(text)
             if not why:
@@ -691,7 +703,7 @@ def main(args: list):
             save_profile(profile)
             if daemon.stop():
                 daemon.start_detached()
-        mode = profile.get("listen_mode", "always")
+        mode = profile.get("listen_mode", "wake")
         print(f"askr voice: {'always listening — acts when you talk to it' if mode == 'always' else 'wake word only'}."
               "  (`askr voice mode always|wake`)")
         return
@@ -771,7 +783,9 @@ def main(args: list):
     display = daemon.StatusFile() if is_daemon else Display()
     profile = load_profile()
     word = profile.get("wake_word") or DEFAULT_WORD
-    always_on = profile.get("listen_mode", "always") == "always"
+    # Wake word by default (2026-11-25: always-on acted on the user's own
+    # conversations); `askr voice mode always` opts back in.
+    always_on = profile.get("listen_mode", "wake") == "always"
     if is_daemon:
         display.wake = word
         display.mode = "always" if always_on else "wake"
@@ -790,7 +804,7 @@ def main(args: list):
     try:
         VoiceLoop(project, listener, transcriber, Talker(), speaker, session_id=session_id,
                   display=display, resolve=daemon.target_transcript, ptt_state=daemon.ptt_on,
-                  mic_off=daemon.mic_off, addressee=Addressee() if always_on else None).run()
+                  mic_off=daemon.mic_off, addressee=Addressee(), always_on=always_on).run()
     finally:
         if lock is not None:
             display.status("off")
