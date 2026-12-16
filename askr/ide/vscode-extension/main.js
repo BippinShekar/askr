@@ -334,6 +334,29 @@ async function findTerminalByAncestorPids(ancestorPids) {
   }
 }
 
+// Starting Claude in a new terminal. Found 2026-12-16: these launches used to
+// TYPE `claude --allowedTools <every approved tool>` into the shell, then type
+// the first prompt once Claude "looked ready". With MCP tool names the line
+// passed what a macOS tty accepts as typed input (~1 KB), got chopped and
+// repeated, Claude never started — and the prompt was then typed into zsh,
+// where an apostrophe left it at `quote>`. Now everything goes into a small
+// launch script (prompt passed to claude as an argument, nothing typed after)
+// and the only thing typed is `bash '<script>'`. The script deletes itself.
+const LAUNCH_DIR = path.join(os.homedir(), '.config', 'askr', 'launch');
+
+function launchClaude(terminal, { tools = [], prompt = '', summary = '' } = {}) {
+  fs.mkdirSync(LAUNCH_DIR, { recursive: true });
+  const file = path.join(LAUNCH_DIR, `claude-${Date.now()}-${process.pid}.sh`);
+  const lines = ['#!/bin/bash', 'rm -f "$0"'];
+  if (summary) lines.push(`printf '%s\\n\\n' ${shellQuote('askr — previous session: ' + summary)}`);
+  const args = ['claude'];
+  if (tools && tools.length) args.push('--allowedTools', shellQuote(tools.join(',')));
+  if (prompt) args.push(shellQuote(prompt));
+  lines.push('exec ' + args.join(' '));
+  fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o700 });
+  terminal.sendText(`bash ${shellQuote(file)}`);
+}
+
 async function openContextCompanion(n) {
   const capturedInput = await captureUnsentInput();
 
@@ -352,28 +375,12 @@ async function openContextCompanion(n) {
   if (n.project_path) termOpts.cwd = n.project_path;
   const terminal = vscode.window.createTerminal(termOpts);
   terminal.show();
-  const toolsFlag = (n.allowed_tools && n.allowed_tools.length)
-    ? ` --allowedTools ${n.allowed_tools.join(',')}`
-    : '';
   const defaultPrompt = n.prompt || 'Read the handover and start on the Next Action immediately. Work autonomously.';
-  const launchPrompt = (capturedInput
+  const launchPrompt = capturedInput
     ? `Read the handover for full context, then continue with what the user was about to ask: ${capturedInput}`
-    : defaultPrompt).replace(/"/g, '').replace(/`/g, '');
-  if (n.last_summary) {
-    // Shell-escape for a raw sendText echo: strip quotes/backticks (command
-    // injection via the other launch prompts already strips these the same
-    // way) plus $ and \ so nothing expands, and collapse to one line.
-    const safeSummary = n.last_summary
-      .replace(/[`"$\\]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (safeSummary) terminal.sendText(`echo "askr — previous session: ${safeSummary}"`);
-  }
-  terminal.sendText(`claude${toolsFlag}`);
-  waitForClaudeReady(terminal).then(() => {
-    terminal.sendText(launchPrompt, false);
-    terminal.sendText('\r', false);
-  });
+    : defaultPrompt;
+  const summary = (n.last_summary || '').replace(/\s+/g, ' ').trim();
+  launchClaude(terminal, { tools: n.allowed_tools, prompt: launchPrompt, summary });
 }
 
 function checkNotification() {
@@ -387,6 +394,16 @@ function checkNotification() {
     // after 6s if no window claims it.
     const currentWorkspace = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath || '';
     if (n.project_path && currentWorkspace && n.project_path !== currentWorkspace) return;
+
+    // Claim it atomically: several Cursor windows poll this file, and the
+    // read-then-write of `shown` below let two of them handle (and launch)
+    // the same notification. First exclusive create wins.
+    const claim = `${NOTIFICATION_PATH}.claim-${String(n.timestamp || n.type || '').replace(/[^0-9A-Za-z]/g, '')}`;
+    try {
+      fs.writeFileSync(claim, String(process.pid), { flag: 'wx' });
+    } catch {
+      return;
+    }
 
     n.shown = true;
     fs.writeFileSync(NOTIFICATION_PATH, JSON.stringify(n));
@@ -408,14 +425,9 @@ function checkNotification() {
         if (n.project_path) termOpts.cwd = n.project_path;
         const terminal = vscode.window.createTerminal(termOpts);
         terminal.show();
-        const toolsFlag = (n.allowed_tools && n.allowed_tools.length)
-          ? ` --allowedTools ${n.allowed_tools.join(',')}`
-          : '';
-        const launchPrompt = (n.prompt || 'Read the handover and continue immediately. Work autonomously.').replace(/"/g, '').replace(/`/g, '');
-        terminal.sendText(`claude${toolsFlag}`);
-        waitForClaudeReady(terminal).then(() => {
-          terminal.sendText(launchPrompt, false);
-          terminal.sendText('\r', false);
+        launchClaude(terminal, {
+          tools: n.allowed_tools,
+          prompt: n.prompt || 'Read the handover and continue immediately. Work autonomously.',
         });
       }
     } else if (n.type === 'quota') {
@@ -468,17 +480,9 @@ function checkNotification() {
       if (n.project_path) termOpts.cwd = n.project_path;
       const terminal = vscode.window.createTerminal(termOpts);
       terminal.show();
-      const safeGoal = goal.replace(/"/g, '').replace(/`/g, '');
-      const toolsFlag = (n.allowed_tools && n.allowed_tools.length)
-        ? ` --allowedTools ${n.allowed_tools.join(',')}`
-        : '';
-      const launchPrompt = n.prompt
-        ? n.prompt.replace(/"/g, '').replace(/`/g, '')
-        : `Read the handover and work on this goal autonomously: ${safeGoal}`;
-      terminal.sendText(`claude${toolsFlag}`);
-      waitForClaudeReady(terminal).then(() => {
-        terminal.sendText(launchPrompt, false);
-        terminal.sendText('\r', false);
+      launchClaude(terminal, {
+        tools: n.allowed_tools,
+        prompt: n.prompt || `Read the handover and work on this goal autonomously: ${goal}`,
       });
       vscode.window.showInformationMessage(`Askr: Starting session — ${goal.slice(0, 80)}`);
     } else if (n.type === 'goal_check') {
@@ -555,15 +559,7 @@ function checkNotification() {
           const termOpts = { name: 'askr', ...(n.project_path ? { cwd: n.project_path } : {}) };
           const terminal = vscode.window.createTerminal(termOpts);
           terminal.show();
-          const toolsFlag = (n.allowed_tools && n.allowed_tools.length)
-            ? ` --allowedTools ${n.allowed_tools.join(',')}`
-            : '';
-          const safePrompt = (n.prompt || n.direction || '').replace(/"/g, '').replace(/`/g, '');
-          terminal.sendText(`claude${toolsFlag}`);
-          waitForClaudeReady(terminal).then(() => {
-            terminal.sendText(safePrompt, false);
-            terminal.sendText('\r', false);
-          });
+          launchClaude(terminal, { tools: n.allowed_tools, prompt: n.prompt || n.direction || '' });
         }
       });
     } else if (n.type === 'direction_confirm' || n.type === 'direction_needed') {
@@ -584,15 +580,7 @@ function checkNotification() {
         if (n.project_path) termOpts.cwd = n.project_path;
         const terminal = vscode.window.createTerminal(termOpts);
         terminal.show();
-        const toolsFlag = (n.allowed_tools && n.allowed_tools.length)
-          ? ` --allowedTools ${n.allowed_tools.join(',')}`
-          : '';
-        const safeInput = input.replace(/"/g, '').replace(/`/g, '');
-        terminal.sendText(`claude${toolsFlag}`);
-        waitForClaudeReady(terminal).then(() => {
-          terminal.sendText(safeInput, false);
-          terminal.sendText('\r', false);
-        });
+        launchClaude(terminal, { tools: n.allowed_tools, prompt: input });
       });
     } else if (n.type === 'guard_warning') {
       // Non-blocking by design (Phase 3.5) — informational only, no action needed.
@@ -967,6 +955,16 @@ function activate(context) {
     vscode.commands.registerCommand(MIC_COMMAND, () => { toggleMic(); refreshVoice(); })
   );
   ensurePttSkipsShell();
+
+  // Notification claims (checkNotification) are one small file each; drop day-old ones.
+  try {
+    const dir = path.dirname(NOTIFICATION_PATH);
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.startsWith('notification.json.claim-')) continue;
+      const full = path.join(dir, f);
+      if (Date.now() - fs.statSync(full).mtimeMs > 86400000) fs.unlinkSync(full);
+    }
+  } catch {}
 
   const voiceItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 999);
   voiceItem.command = 'askr.voiceMenu';

@@ -397,7 +397,7 @@ def _terminal_app_fallback_worker(project_path: str, claude_bin: str, tools_flag
                                    safe_prompt: str, notif_path: str, delay: int = 20):
     """
     Runs in a detached subprocess. Waits `delay` seconds, then opens Terminal.app
-    and types the prompt — UNLESS the extension already claimed the notification
+    on a launch script that starts Claude with the prompt — UNLESS the extension already claimed the notification
     (notif.shown == True, which it sets synchronously the moment it reads the file,
     well before this delay elapses in the common case).
 
@@ -419,18 +419,39 @@ def _terminal_app_fallback_worker(project_path: str, claude_bin: str, tools_flag
     except Exception:
         pass
 
-    # shlex.quote guards the shell layer (project_path could contain ; $() ` etc),
-    # _applescript_quote guards the AppleScript string layer (a literal " would
-    # otherwise close the do-script string early) — both are needed, independently.
-    start_cmd = f'cd {shlex.quote(project_path)} && {claude_bin}{tools_flag}'
-    open_script = 'tell application "Terminal"\n  do script ' + _applescript_quote(start_cmd) + '\n  activate\nend tell'
+    # Same as the IDE extension's launchClaude (2026-12-16): typing a long
+    # `claude --allowedTools …` line, then keystroking the prompt, broke once
+    # the tool list passed what a tty accepts as typed input (~1 KB) — and the
+    # prompt then landed in the shell. Write it all to a launch script; the
+    # only thing Terminal.app types is `bash '<script>'`.
+    script = write_launch_script(project_path, claude_bin, tools_flag, safe_prompt)
+    open_script = ('tell application "Terminal"\n  do script '
+                   + _applescript_quote(f"bash {shlex.quote(script)}") + "\n  activate\nend tell")
     subprocess.run(["osascript", "-e", open_script], timeout=5,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _time.sleep(10)
-    type_script = ('tell application "Terminal"\n  tell front window\n'
-                    f'    keystroke {_applescript_quote(safe_prompt)}\n    key code 36\n  end tell\nend tell')
-    subprocess.run(["osascript", "-e", type_script], timeout=5,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+_LAUNCH_DIR = os.path.expanduser("~/.config/askr/launch")
+
+
+def write_launch_script(project_path: str, claude_bin: str, tools_flag: str, prompt: str) -> str:
+    """A self-deleting script that cds into the project and starts Claude with
+    its tools and first prompt as arguments — nothing typed after it starts."""
+    os.makedirs(_LAUNCH_DIR, exist_ok=True)
+    tools = tools_flag.split("--allowedTools", 1)[1].strip() if "--allowedTools" in tools_flag else ""
+    args = [shlex.quote(claude_bin)]
+    if tools:
+        args += ["--allowedTools", shlex.quote(tools)]
+    if prompt:
+        args.append(shlex.quote(prompt))
+    path = os.path.join(_LAUNCH_DIR, f"claude-{int(time.time() * 1000)}-{os.getpid()}.sh")
+    with open(path, "w") as f:
+        f.write("#!/bin/bash\n")
+        f.write('rm -f "$0"\n')
+        f.write(f"cd {shlex.quote(project_path)} || exit 1\n")
+        f.write("exec " + " ".join(args) + "\n")
+    os.chmod(path, 0o700)
+    return path
 
 
 def _spawn_terminal_app_fallback(project_path: str, claude_bin: str, tools_flag: str,
