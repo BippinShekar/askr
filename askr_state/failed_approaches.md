@@ -277,3 +277,5 @@ Cumulative cross-session log. Never overwritten — append only.
 - [2026-10-30] Smoke-test harness without process isolation — Hung and left background processes; killed bash wrapper but not python child; fixed with start_new_session and killpg
 - [2026-10-30] speech_rms using top 30% of frames — Silence diluted the measurement; switched to 90th percentile for more accurate floor
 - [2026-10-30] PreCompact hook killing sessions on compaction — Killed wrong sessions (cwd-based PID guess), killed idle sessions, killed mid-turn sessions; removed entirely
+- [2026-12-16] Typing full command line with all tools and prompt into terminal — Command exceeded macOS terminal input buffer (~1 KB) with long MCP tool names; chopped and repeated, Claude never started
+- [2026-12-18] Typing full launch command with all tools and prompt directly into terminal — macOS terminal input buffer limit (~1 KB) was exceeded by expanded MCP tool names; command was chopped, repeated, and never executed
