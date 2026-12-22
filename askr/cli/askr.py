@@ -1298,9 +1298,26 @@ def cmd_prefs(args: list[str]):
             idx = args.index("--scope")
             if idx + 1 < len(args) and args[idx + 1] in ("global", "project"):
                 scope = args[idx + 1]
-        bp.write_rule(text, scope, os.getcwd())
+        explicit = ""
+        if "--project" in args:
+            idx = args.index("--project")
+            if idx + 1 < len(args):
+                explicit = args[idx + 1]
+        project = ""
+        if scope == "project":
+            project = bp.resolve_project_path(text, explicit)
+            if not project:
+                # Never fall back to a bogus cwd (the IDE extension host runs
+                # us from the filesystem root). Leave the rule pending.
+                console.print(
+                    f"\n  [red]no project dir found for:[/red] {text}\n"
+                    "  [dim]run from the project, or pass --project PATH. still pending.[/dim]\n"
+                )
+                sys.exit(1)
+        bp.write_rule(text, scope, project)
         bp.remove_pending(text)
-        console.print(f"\n  [green]✓[/green] persisted to {scope}: [bold]{text}[/bold]\n")
+        where = bp._claude_md_path(scope, project)
+        console.print(f"\n  [green]✓[/green] persisted to {where}: [bold]{text}[/bold]\n")
 
     elif sub == "discard":
         if len(args) < 2:

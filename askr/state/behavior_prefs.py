@@ -67,6 +67,34 @@ def _project_claude_md(project_path: str = "") -> str:
     return os.path.join(project_path or os.getcwd(), "CLAUDE.md")
 
 
+def _is_usable_project_dir(path: str) -> bool:
+    if not path:
+        return False
+    path = os.path.abspath(os.path.expanduser(path))
+    return (
+        os.path.isdir(path)
+        and path != os.path.sep
+        and path != os.path.expanduser("~")
+    )
+
+
+def resolve_project_path(rule: str, explicit: str = "") -> str:
+    """Pick the dir a project-scope `keep` writes to: explicit --project, else
+    the pending entry's recorded project_path, else cwd. Returns "" when none
+    is usable. Root and $HOME never count: the IDE extension host runs with
+    cwd at root, which is how every Keep used to target a CLAUDE.md there."""
+    candidates = [explicit]
+    for p in _load_pending():
+        if _is_similar(rule, p.get("rule", "")):
+            candidates.append(p.get("project_path", ""))
+            break
+    candidates.append(os.getcwd())
+    for c in candidates:
+        if _is_usable_project_dir(c):
+            return os.path.abspath(os.path.expanduser(c))
+    return ""
+
+
 def _claude_md_path(scope: str, project_path: str = "") -> str:
     return GLOBAL_CLAUDE_MD if scope == "global" else _project_claude_md(project_path)
 

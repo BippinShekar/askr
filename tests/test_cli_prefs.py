@@ -78,6 +78,38 @@ class CmdPrefsTests(unittest.TestCase):
         self.assertEqual(bp.read_persisted_rules("project"), ["Some rule"])
         self.assertEqual(bp.read_persisted_rules("global"), [])
 
+    def test_keep_from_root_cwd_uses_pending_project_path(self):
+        # Regression: the Cursor extension host runs `askr prefs keep` with
+        # cwd "/", which used to write /CLAUDE.md and crash (read-only FS).
+        bp.add_pending([{"rule": "Look at real UI first", "confidence": 0.9, "scope": "project"}],
+                       project_path=self.project_dir)
+        os.chdir("/")
+        cmd_prefs(["keep", "Look at real UI first", "--scope", "project"])
+        self.assertEqual(bp.read_persisted_rules("project", self.project_dir), ["Look at real UI first"])
+        self.assertEqual(bp.load_pending(), [])
+
+    def test_keep_explicit_project_flag_wins(self):
+        other = os.path.join(self._tmp.name, "other")
+        os.makedirs(other)
+        bp.add_pending([{"rule": "R1", "confidence": 0.9, "scope": "project"}],
+                       project_path=self.project_dir)
+        os.chdir("/")
+        cmd_prefs(["keep", "R1", "--scope", "project", "--project", other])
+        self.assertEqual(bp.read_persisted_rules("project", other), ["R1"])
+        self.assertEqual(bp.read_persisted_rules("project", self.project_dir), [])
+
+    def test_keep_with_no_usable_project_exits_and_stays_pending(self):
+        bp.add_pending([{"rule": "R2", "confidence": 0.9, "scope": "project"}], project_path="")
+        os.chdir("/")
+        with self.assertRaises(SystemExit):
+            cmd_prefs(["keep", "R2", "--scope", "project"])
+        self.assertEqual([p["rule"] for p in bp.load_pending()], ["R2"])
+
+    def test_keep_global_from_root_cwd_still_works(self):
+        os.chdir("/")
+        cmd_prefs(["keep", "G1", "--scope", "global"])
+        self.assertEqual(bp.read_persisted_rules("global"), ["G1"])
+
     def test_discard_clears_pending_without_persisting(self):
         bp.add_pending([{"rule": "Always build in stages", "confidence": 0.9, "scope": "global"}])
         cmd_prefs(["discard", "Always build in stages"])

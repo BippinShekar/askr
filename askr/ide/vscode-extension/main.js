@@ -519,11 +519,16 @@ function checkNotification() {
         'Keep', 'Discard'
       ).then(action => {
         if (!action) return;  // dismissed — stays in `askr prefs pending` untouched
+        // The extension host's cwd is "/", so without an explicit project the
+        // CLI used to try writing /CLAUDE.md and every Keep failed.
+        const runOpts = n.project_path ? { cwd: n.project_path } : {};
         rules.forEach(r => {
           if (action === 'Keep') {
-            runAskrSilently(['prefs', 'keep', r.rule, '--scope', r.scope || 'project']);
+            const keepArgs = ['prefs', 'keep', r.rule, '--scope', r.scope || 'project'];
+            if (n.project_path) keepArgs.push('--project', n.project_path);
+            runAskrSilently(keepArgs, runOpts);
           } else {
-            runAskrSilently(['prefs', 'discard', r.rule]);
+            runAskrSilently(['prefs', 'discard', r.rule], runOpts);
           }
         });
       });
