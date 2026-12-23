@@ -46,6 +46,8 @@ def _isolate_real_askr_side_effects(tmp_path, monkeypatch):
     from askr.clients import voice as _voice_client  # noqa: F401
     from askr.session import lifecycle
     monkeypatch.setattr(lifecycle, "_spawn_terminal_app_fallback", lambda *a, **k: None)
+    # Claude Code's live-session registry: tests must not see the machine's real sessions.
+    monkeypatch.setattr(terminal, "_CLAUDE_SESSIONS_DIR", str(tmp_path / "claude_sessions"))
 
     real_root = os.path.expanduser("~/.config/askr")
     sandbox = tmp_path / "config_askr"

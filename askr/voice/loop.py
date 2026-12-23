@@ -512,7 +512,10 @@ class VoiceLoop:
         """Hand `text` to the session; returns what happened (the agent tells the user)."""
         if terminal.type_prompt(self.session_id, text, self.project_path) and self._claimed():
             self.display.line("info", "  delivered to the session's terminal")
-            return "typed into its terminal"
+            where = os.path.basename(self._session_cwd() or "")
+            # Named so the reply can say where it went ("Sent to cyantist") and
+            # a wrong target is caught the moment it happens, not later.
+            return f"typed into its terminal (project: {where})" if where else "typed into its terminal"
         if in_flight:
             inbox.post(self.session_id, text)
             self.display.line("error", "  terminal not found — queued for the end of this turn")

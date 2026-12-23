@@ -19,6 +19,7 @@ import time
 import uuid
 
 _PIDS_DIR = os.path.expanduser("~/.config/askr/session_pids")
+_CLAUDE_SESSIONS_DIR = os.path.expanduser("~/.claude/sessions")
 _VOICE_PROMPT_PATH = os.path.expanduser("~/.config/askr/voice_prompt.json")
 
 
@@ -59,14 +60,48 @@ def record_own_pid(session_id: str):
         pass
 
 
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def claude_sessions() -> dict:
+    """session_id -> pid from Claude Code's own registry (~/.claude/sessions/<pid>.json),
+    which every interactive session writes and keeps current across /clear and
+    resume. Unlike askr's pid files it doesn't need askr's hooks in that
+    project — found 2026-12-23: a cyantist session (no askr init there) was
+    invisible, so voice sent its request to the askr session instead."""
+    out = {}
+    try:
+        names = os.listdir(_CLAUDE_SESSIONS_DIR)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(_CLAUDE_SESSIONS_DIR, name)) as f:
+                data = json.load(f)
+            pid, sid = int(data.get("pid") or 0), str(data.get("sessionId") or "")
+        except (OSError, ValueError, TypeError):
+            continue
+        if pid and sid and data.get("kind", "interactive") == "interactive" and _alive(pid):
+            out[sid] = pid
+    return out
+
+
 def session_pid(session_id: str) -> int | None:
     try:
         with open(os.path.join(_PIDS_DIR, session_id)) as f:
             pid = int(f.read().strip())
-        os.kill(pid, 0)
-        return pid
+        if _alive(pid):
+            return pid
     except (OSError, ValueError):
-        return None
+        pass
+    return claude_sessions().get(session_id)
 
 
 def type_prompt(session_id: str, text: str, project_path: str = "") -> bool:

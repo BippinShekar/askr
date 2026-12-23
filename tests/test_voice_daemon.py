@@ -50,6 +50,42 @@ def test_target_is_the_focused_claude_terminal(tmp_path):
         assert daemon.target_transcript() == paths["bbb"]
 
 
+def _claude_registry(pid, sid, kind="interactive"):
+    os.makedirs(terminal._CLAUDE_SESSIONS_DIR, exist_ok=True)
+    with open(os.path.join(terminal._CLAUDE_SESSIONS_DIR, f"{pid}.json"), "w") as f:
+        json.dump({"pid": pid, "sessionId": sid, "kind": kind}, f)
+
+
+def test_focused_session_without_askr_hooks_is_still_the_target(tmp_path):
+    # Regression 2026-12-23: a cyantist session (no askr init, so no askr pid
+    # file) was focused, but voice sent the request to the askr session.
+    _session("askr-sess", 111)
+    _claude_registry(222, "cyantist-sess")
+    paths = {"askr-sess": str(tmp_path / "a.jsonl"), "cyantist-sess": str(tmp_path / "c.jsonl")}
+    for p in paths.values():
+        open(p, "w").close()
+    os.utime(paths["cyantist-sess"], (1, 1))  # askr is the more recently active one
+    daemon._write_json(daemon.FOCUS_PATH, {"shell_pid": 999})
+    with patch.object(terminal.os, "kill"), \
+         patch.object(daemon, "_ancestors", side_effect=lambda pid: {111: [111, 5], 222: [222, 999]}[pid]), \
+         patch.object(daemon, "transcript_for", side_effect=lambda sid: paths[sid]):
+        assert daemon.target_transcript() == paths["cyantist-sess"]
+        assert terminal.session_pid("cyantist-sess") == 222
+
+
+def test_registry_wins_over_a_stale_askr_pid_file_after_clear():
+    _session("before-clear", 333)
+    _claude_registry(333, "after-clear")
+    with patch.object(terminal.os, "kill"):
+        assert daemon.live_sessions() == {"after-clear": 333}
+
+
+def test_non_interactive_and_dead_registry_entries_are_ignored():
+    _claude_registry(2 ** 22 + 9, "dead")
+    _claude_registry(os.getpid(), "headless", kind="sdk")
+    assert daemon.live_sessions() == {}
+
+
 def test_dead_sessions_are_never_targets(tmp_path):
     _session("gone", 2 ** 22 + 7)
     assert daemon.live_sessions() == {}

@@ -183,14 +183,24 @@ def _ancestors(pid: int) -> list:
 
 def live_sessions() -> dict:
     """session_id -> claude pid, for sessions whose claude is still running."""
-    out = {}
+    # Claude Code's registry covers every session, askr hooks or not, and is
+    # current per pid; askr's own pid files only fill in what it lacks.
+    out = terminal.claude_sessions()
+    claimed = set(out.values())
     try:
         names = os.listdir(terminal._PIDS_DIR)
     except OSError:
-        return out
+        names = []
     for sid in names:
-        pid = terminal.session_pid(sid)
-        if pid:
+        if sid in out:
+            continue
+        try:
+            with open(os.path.join(terminal._PIDS_DIR, sid)) as f:
+                pid = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        # A pid Claude now lists under another id: this file is from before /clear.
+        if pid not in claimed and terminal._alive(pid):
             out[sid] = pid
     return out
 
