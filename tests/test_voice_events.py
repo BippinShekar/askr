@@ -23,14 +23,25 @@ def test_drain_takes_each_event_once_and_drops_stale():
     assert events.drain(now=10 ** 12) == []  # far in the future: stale
 
 
-def test_loop_speaks_blocking_events_but_not_a_repeat_idle(tmp_path):
+def test_loop_speaks_blocking_events_only_for_a_voice_asked_turn(tmp_path):
     loop, talker, speaker, _ = _loop(tmp_path, "", Reply("x"))
     events.post(loop.session_id, "permission_prompt", "Claude needs your permission to use Bash")
     loop.speak_events()
+    assert speaker.said == []                # typed turn: screen only
+    loop._asked_sessions.add(loop.session_id)
+    events.post(loop.session_id, "permission_prompt", "Claude needs your permission to use Bash")
+    loop.speak_events()
     assert speaker.said == ["It needs your OK to use Bash"]
+
+
+def test_idle_nags_and_other_askr_pings_are_never_spoken(tmp_path):
+    loop, talker, speaker, _ = _loop(tmp_path, "", Reply("x"))
+    loop._asked_sessions.add(loop.session_id)
     events.post(loop.session_id, "idle_prompt", "Claude is waiting for your input")
-    loop.speak_events()                      # it just spoke: "waiting on you" would be a repeat
-    assert len(speaker.said) == 1
+    events.post(loop.session_id, "announce", "Quota resets in 5 minutes")
+    events.post("other", "permission_prompt", "Claude needs your permission to use Bash")
+    loop.speak_events()
+    assert speaker.said == []
 
 
 def test_notification_hook_posts_for_a_running_daemon(tmp_path):

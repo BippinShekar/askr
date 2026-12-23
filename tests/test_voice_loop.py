@@ -142,14 +142,43 @@ def test_no_terminal_when_idle_says_so(tmp_path):
     assert "couldn't find" in speaker.said[-1]
 
 
-def test_narration_speaks_turn_end_and_records_it(tmp_path):
-    loop, talker, speaker, t = _loop(tmp_path, "", Reply("x"))
+def _end_turn(t, text):
     with open(t, "a") as f:
-        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "All tests pass."}]}}) + "\n")
+        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}) + "\n")
         f.write(json.dumps({"type": "system", "subtype": "turn_duration"}) + "\n")
+
+
+def test_narration_speaks_turn_end_of_a_voice_request_once(tmp_path):
+    loop, talker, speaker, t = _loop(tmp_path, "askr run the tests", Reply("On it.", "Run the tests."))
+    with patch.object(loop, "deliver", return_value="typed into its terminal"):
+        loop.handle_utterance(b"audio")
+    _end_turn(t, "All tests pass.")
     loop.narrate()
-    assert speaker.said == ["spoken: All tests pass."]
+    assert speaker.said == ["On it.", "spoken: All tests pass."]
     assert talker.updates == ["spoken: All tests pass."]
+    _end_turn(t, "Typed follow-up done.")  # next turn was typed, not asked by voice
+    loop.narrate()
+    assert speaker.said[-1] == "spoken: All tests pass."
+
+
+def test_typed_turns_and_progress_are_never_narrated(tmp_path):
+    loop, talker, speaker, t = _loop(tmp_path, "", Reply("x"))
+    _end_turn(t, "All tests pass.")
+    loop.narrate()
+    assert speaker.said == []
+    loop._asked_sessions.add(loop.session_id)
+    with open(t, "a") as f:
+        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "halfway"}]}}) + "\n")
+    loop.narrator.progress_every = 0
+    loop.narrate()
+    assert speaker.said == []
+
+
+def test_failed_delivery_does_not_unlock_narration(tmp_path):
+    loop, talker, speaker, t = _loop(tmp_path, "askr run tests", Reply("Sure.", "Run the tests."))
+    with patch.object(terminal, "type_prompt", return_value=False):
+        loop.handle_utterance(b"audio")
+    assert loop.session_id not in loop._asked_sessions
 
 
 def test_pinned_session(tmp_path):

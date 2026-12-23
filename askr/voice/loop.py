@@ -30,9 +30,6 @@ from askr.voice.wake import WakeGate
 _RETARGET_EVERY_SECS = 10.0
 _CLAIM_TIMEOUT_SECS = 6.0
 _PARTIAL_EVERY_SECS = 1.0
-# "Waiting for your input" right after askr spoke (usually the turn-done
-# summary) is a repeat — skip it inside this window.
-_IDLE_QUIET_SECS = 90.0
 # A spoken "OK?" for a shell command/AppleScript expires after this long.
 _CONFIRM_SECS = 120.0
 # Claude Code needs a moment after Esc before a typed prompt starts a new turn.
@@ -80,6 +77,11 @@ class VoiceLoop:
         self._permission = None  # the permission prompt a spoken "yes" would answer
         self._pending_action = None  # a shell/AppleScript run waiting for the user's OK
         self._menu_open = False
+        # Sessions whose current turn the user started by voice. Only these get
+        # spoken back (turn end, its question, its permission prompt); anything
+        # else — typed turns, idle nags, other askr pings — stays on screen only.
+        # User rule 2026-12-23: never speak unless they started it or asked.
+        self._asked_sessions = set()
         self.agent = agent or VoiceAgent(self._tool_handlers(), post=getattr(talker, "_post", None))
         self._ptt = None  # list of texts while push-to-talk is recording
         self.transcript_path = ""
@@ -303,7 +305,10 @@ class VoiceLoop:
         self.display.line("claude", f"  → {text}")
         self.last_request = text
         self._status("sending")
-        return self.deliver(text, in_flight)
+        result = self.deliver(text, in_flight)
+        if not result.startswith("error"):
+            self._asked_sessions.add(self.session_id)
+        return result
 
     # --- Mac control (askr/voice/mac.py) ---------------------------------
 
@@ -403,11 +408,15 @@ class VoiceLoop:
         """Say it when a session is blocked on the user (askr/voice/events.py)."""
         for event in events.drain(self.clock()):
             same = event.get("session_id") == self.session_id
-            if event.get("kind") == "idle_prompt" and self.clock() - self._last_spoke < _IDLE_QUIET_SECS:
-                continue  # it just said the turn was done; "waiting on you" would be a repeat
+            kind = event.get("kind")
             line = events.spoken(event, same)
-            if event.get("kind") == "permission_prompt":
+            if kind == "permission_prompt":
+                # Always remembered, so "Juno, approve it" works even unannounced.
                 line = self._note_permission(event, same) or line
+            if kind in ("idle_prompt", "announce") or event.get("session_id") not in self._asked_sessions:
+                # Not part of something the user asked by voice: screen only.
+                self.display.line("info", f"  (quiet) {line}")
+                continue
             self.display.line("askr", line)
             self._speak(line)
             self.gate.open_window(self.clock())  # the answer ("yeah go ahead") needs no wake word
@@ -546,6 +555,14 @@ class VoiceLoop:
         if not self.narrator:
             return
         for event in self.narrator.poll(self.clock()):
+            sid = self.session_id
+            asked = sid in self._asked_sessions
+            if event.kind == "done":
+                self._asked_sessions.discard(sid)  # the turn they asked for is over
+            if not asked or event.kind == "progress":
+                # Typed turns are never narrated; mid-turn progress is commentary
+                # nobody asked for. The turn's end and its questions are the answer.
+                continue
             self._status("thinking")
             spoken = self.talker.narrate(event.text, self.last_request, event.kind)
             if spoken.strip().upper().startswith("SKIP"):

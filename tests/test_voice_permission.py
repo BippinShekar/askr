@@ -26,8 +26,10 @@ def test_describe_and_pending():
     assert permission.describe(BASH["message"]["content"][0]) == "run npm test"
 
 
-def _with_prompt(tmp_path, heard):
+def _with_prompt(tmp_path, heard, asked=True):
     loop, talker, speaker, t = _loop(tmp_path, heard, Reply("x", "should not send"), session_entries=[BASH])
+    if asked:  # the user started this turn by voice
+        loop._asked_sessions.add(loop.session_id)
     events.post(loop.session_id, "permission_prompt", "Claude needs your permission to use Bash", str(tmp_path))
     loop.speak_events()
     return loop, talker, speaker, t
@@ -41,6 +43,15 @@ def test_prompt_is_described_and_a_spoken_yes_approves_it(tmp_path):
         loop.handle_utterance(b"a")        # conversation is open after askr asked: no wake word
     assert keys.call_args[0][1] == [ENTER]
     assert talker.seen == []               # answered directly, nothing sent to Claude
+
+
+def test_prompt_in_a_typed_turn_stays_quiet_but_can_still_be_approved(tmp_path):
+    loop, talker, speaker, _ = _with_prompt(tmp_path, "askr yes", asked=False)
+    assert speaker.said == []              # nobody asked by voice: no unprompted speech
+    with patch.object(terminal, "type_keys", return_value=True) as keys, \
+         patch.object(loop, "_claimed", return_value=True):
+        loop.handle_utterance(b"a")        # but "askr, yes" still answers it
+    assert keys.call_args[0][1] == [ENTER]
 
 
 def test_always_and_no(tmp_path):
