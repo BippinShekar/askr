@@ -945,6 +945,24 @@ async function voiceMenu() {
   }
 }
 
+// `askr ide reload` (or `askr ide install`) writes ide_reload.json with a
+// timestamp; every window whose extension started before it reloads itself,
+// so a new extension applies to all Cursor windows at once. A window started
+// after the stamp is already current and ignores it — no reload loop.
+const IDE_RELOAD_PATH = path.join(os.homedir(), '.config', 'askr', 'ide_reload.json');
+const ACTIVATED_AT = Date.now() / 1000;
+let reloadRequested = false;
+function checkIdeReload() {
+  if (reloadRequested) return;
+  try {
+    const r = JSON.parse(fs.readFileSync(IDE_RELOAD_PATH, 'utf8'));
+    if (Number(r.ts) > ACTIVATED_AT) {
+      reloadRequested = true;
+      vscode.commands.executeCommand('workbench.action.reloadWindow');
+    }
+  } catch {}
+}
+
 function activate(context) {
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 1000);
   item.command = 'askr.openStatus';
@@ -984,7 +1002,7 @@ function activate(context) {
   writeVoiceFocus();
   ensureVoiceDaemon();
   refreshVoice();
-  const voiceTimer = setInterval(() => { ensureVoiceDaemon(); refreshVoice(); }, 1000);
+  const voiceTimer = setInterval(() => { ensureVoiceDaemon(); refreshVoice(); checkIdeReload(); }, 1000);
   context.subscriptions.push({ dispose: () => clearInterval(voiceTimer) });
 
   try {

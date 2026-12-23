@@ -1332,6 +1332,42 @@ def cmd_prefs(args: list[str]):
         console.print("  [dim]use: remove / pending / keep / discard[/dim]\n")
 
 
+IDE_RELOAD_PATH = os.path.expanduser("~/.config/askr/ide_reload.json")
+
+
+def _broadcast_ide_reload():
+    """Every window running the askr extension (one that has the reload
+    watcher) reloads itself within ~1s of this."""
+    import json as _json
+    import time as _time
+    os.makedirs(os.path.dirname(IDE_RELOAD_PATH), exist_ok=True)
+    tmp = IDE_RELOAD_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        _json.dump({"ts": _time.time()}, f)
+    os.replace(tmp, IDE_RELOAD_PATH)
+
+
+def cmd_ide(args: list):
+    """
+    askr ide install  - copy the extension into Cursor/VS Code, then reload every window
+    askr ide reload   - reload every window running the askr extension
+    """
+    sub = args[0] if args else ""
+    if sub == "install":
+        dirs = _install_ide_extension()
+        if not dirs:
+            console.print("\n  [red]no ~/.cursor/extensions or ~/.vscode/extensions found[/red]\n")
+            sys.exit(1)
+        for d in dirs:
+            console.print(f"  [green]✓[/green] extension copied to {d}")
+    if sub in ("install", "reload"):
+        _broadcast_ide_reload()
+        console.print("  [green]✓[/green] reloading every window running the askr extension\n"
+                      "  [dim]windows still on an older extension (no reload watcher) need one manual reload[/dim]\n")
+        return
+    console.print("\n  [dim]use: askr ide install | askr ide reload[/dim]\n")
+
+
 def cmd_launch(args: list):
     """
     askr launch — show daemon status and session info.
@@ -2086,6 +2122,8 @@ def main():
         console.print("  [dim]askr guard list          - show writes held pending your approval[/dim]")
         console.print("  [dim]askr guard approve <f>   - allow a held write through[/dim]")
         console.print("  [dim]askr guard discard <f>   - reject a held write[/dim]")
+        console.print("  [dim]askr ide install         - reinstall the Cursor/VS Code extension and reload every window[/dim]")
+        console.print("  [dim]askr ide reload          - reload every Cursor/VS Code window running askr[/dim]")
         console.print("  [dim]askr voice               - talk to this project's Claude session (\"askr …\")[/dim]")
         console.print()
         sys.exit(0)
@@ -2119,6 +2157,8 @@ def main():
         cmd_graph()
     elif cmd == "guard":
         cmd_guard(rest)
+    elif cmd == "ide":
+        cmd_ide(rest)
     elif cmd == "voice":
         from askr.voice.loop import main as voice_main
         voice_main(rest)
