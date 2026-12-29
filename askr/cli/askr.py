@@ -1347,6 +1347,32 @@ def _broadcast_ide_reload():
     os.replace(tmp, IDE_RELOAD_PATH)
 
 
+def cmd_dedup(args: list):
+    """
+    askr dedup [project_dir]  - drop repeated rows from decisions.jsonl and
+    rejected_decisions.jsonl (keeps the first of each). Default: this project.
+    """
+    from askr.state.dedup import KEY_FIELDS, compact
+    if args:
+        state_dir = os.path.join(os.path.abspath(os.path.expanduser(args[0])), "askr_state")
+    else:
+        state_dir = get_state_dir()
+    if not os.path.isdir(state_dir):
+        console.print(f"\n  [red]no askr_state in {os.path.dirname(state_dir)}[/red]\n")
+        sys.exit(1)
+    console.print()
+    for name, fields in KEY_FIELDS.items():
+        path = os.path.join(state_dir, name)
+        if not os.path.exists(path):
+            continue
+        before, after = compact(path, fields)
+        if before == after:
+            console.print(f"  [dim]{name}: {before} rows, no duplicates[/dim]")
+        else:
+            console.print(f"  [green]✓[/green] {name}: {before} → {after} rows ({before - after} duplicates removed)")
+    console.print()
+
+
 def cmd_ide(args: list):
     """
     askr ide install  - copy the extension into Cursor/VS Code, then reload every window
@@ -2132,6 +2158,7 @@ def main():
         console.print("  [dim]askr guard list          - show writes held pending your approval[/dim]")
         console.print("  [dim]askr guard approve <f>   - allow a held write through[/dim]")
         console.print("  [dim]askr guard discard <f>   - reject a held write[/dim]")
+        console.print("  [dim]askr dedup [dir]         - remove repeated rows from decisions/rejections logs[/dim]")
         console.print("  [dim]askr ide install         - reinstall the Cursor/VS Code extension and reload every window[/dim]")
         console.print("  [dim]askr ide reload          - reload every Cursor/VS Code window running askr[/dim]")
         console.print("  [dim]askr voice               - talk to this project's Claude session (\"askr …\")[/dim]")
@@ -2167,6 +2194,8 @@ def main():
         cmd_graph()
     elif cmd == "guard":
         cmd_guard(rest)
+    elif cmd == "dedup":
+        cmd_dedup(rest)
     elif cmd == "ide":
         cmd_ide(rest)
     elif cmd == "voice":
