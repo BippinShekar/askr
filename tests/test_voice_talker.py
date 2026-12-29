@@ -127,7 +127,7 @@ def test_respond_sends_digest_and_keeps_spoken_history_only():
     r = t.respond("also run the link", "Turn running: yes")
     assert r.send == "Also run lint"
     assert "Turn running: yes" in calls[0]["messages"][-1]["content"]
-    assert calls[0]["model"] == "claude-haiku-4-5-20251001"
+    assert calls[0]["model"] == "claude-haiku-5-5"
     t.respond("thanks", "Turn running: no")
     # Second call carries prior spoken turns but not the stale first digest.
     second = calls[1]["messages"]

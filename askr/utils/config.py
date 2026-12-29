@@ -7,7 +7,7 @@ You are a code-aware assistant. Codebase context is provided  - use it to ground
 - No fluff, no introductions, no restating the question. Minimal tokens.
 """
 
-MAX_TOKENS = 300
+MAX_TOKENS = 1000  # 5.x tokenizer counts ~30% more, and low-effort thinking can use some
 TEMPERATURE = 0.2
 
 DEFAULT_MODE = "default"

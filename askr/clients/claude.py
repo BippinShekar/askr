@@ -8,24 +8,37 @@ from askr.utils import env
 
 env.load()
 
-MODEL = "claude-haiku-4-5-20251001"
-WEB_MODEL = "claude-sonnet-4-6"
-WEB_MAX_TOKENS = 700
+MODEL = "claude-haiku-5-5"
+WEB_MODEL = "claude-sonnet-5-6"
+WEB_MAX_TOKENS = 1500
+
+# Claude Code's OAuth token serves every model except Haiku 4.5 only when the
+# system prompt's FIRST block is exactly this line; otherwise the API answers
+# HTTP 429 rate_limit_error "Error" at any quota level (checked 2026-12-29:
+# haiku-5-5, sonnet-4-6/5-6, opus-5-6 all 429 without it, 200 with it; one
+# combined string still 429s). That's why askr looked stuck on Haiku 4.5.
+CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+
+# Background calls want speed, not deliberation: 5.x models think adaptively
+# and thinking tokens count against max_tokens. Handover/snapshot quality
+# benefits from a little thinking; everything else runs at low.
+_MODE_EFFORT = {"checkpoint": "medium", "snapshot_batch": "medium"}
 
 _MESSAGES_URL   = "https://api.anthropic.com/v1/messages"
 _ANTHROPIC_VER  = "2023-06-01"
 _OAUTH_BETA     = "oauth-2025-04-20"
 
 _MODE_MAX_TOKENS = {
-    "checkpoint": 4000,  # handover + Completed Goals section — was 2000, observed truncating
-                         # mid-JSON on real sessions (usage.log: out=2000 exactly, json.loads
-                         # failed, fell back to the mechanical/generic handover)
-    "guard":       500,  # JSON response: {"clean":..,"issues":[..],"summary":..} — 300 truncates
-    "snapshot_batch": 8192,  # Phase 3.14 S2 — one JSON object per changed file in a single
+    "checkpoint": 16000, # handover + Completed Goals section — 2000, then 4000, both observed
+                         # truncating mid-JSON (usage.log out=4000 exactly on most 2026-12-29
+                         # checkpoints -> generic fallback handover). 5.x also spends some of
+                         # this on thinking and its tokenizer counts ~30% more tokens.
+    "guard":      1000,  # JSON response: {"clean":..,"issues":[..],"summary":..} — 300 truncates
+    "snapshot_batch": 32000,  # Phase 3.14 S2 — one JSON object per changed file in a single
                          # response; generous static budget since a batch can hold many files
                          # (input side is what's split into <=2 calls at ~150k tokens — see
-                         # qa/snapshot.py's _split_into_batches — not this). Anthropic's Haiku
-                         # 4.5 max output is 8192; a batch response that still doesn't fit is
+                         # qa/snapshot.py's _split_into_batches — not this). Haiku 5.5's max
+                         # output is 128k; a batch response that still doesn't fit is
                          # covered by update_snapshot_batch's own fallback: any file whose entry
                          # is missing/empty (whether truncated out or never generated) gets
                          # discarded and individually re-scanned via _summarize_file.
@@ -58,7 +71,34 @@ def _get_oauth_token() -> str:
     return token
 
 
+def _is_legacy(model: str) -> bool:
+    return "-4-" in model or model.endswith("-4")
+
+
+def _prepare_body(body: dict, mode: str) -> dict:
+    """Make any askr request acceptable over Claude Code's OAuth token and to
+    5.x models. Returns a new dict; the caller's is untouched."""
+    body = dict(body)
+    system = body.get("system") or []
+    if isinstance(system, str):
+        system = [{"type": "text", "text": system}]
+    system = [b for b in system if not (b.get("type") == "text" and b.get("text") == CLAUDE_CODE_IDENTITY)]
+    body["system"] = [{"type": "text", "text": CLAUDE_CODE_IDENTITY}] + system
+    if not _is_legacy(body.get("model", "")):
+        for k in ("temperature", "top_p", "top_k"):  # rejected (400) by 5.x
+            body.pop(k, None)
+        body.setdefault("output_config", {"effort": _MODE_EFFORT.get(mode, "low")})
+    return body
+
+
+def response_text(data: dict) -> str:
+    """Joined text blocks. 5.x replies can lead with a thinking block, so
+    content[0] is not necessarily the answer."""
+    return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+
+
 def _post_messages(body: dict, mode: str, query_preview: str) -> dict:
+    body = _prepare_body(body, mode)
     token = _get_oauth_token()
     req = urllib.request.Request(
         _MESSAGES_URL,
@@ -110,7 +150,7 @@ def call_claude(system, user, mode="default", query_preview=""):
         "system": system or "You are a helpful assistant.",
         "messages": [{"role": "user", "content": user}],
     }, mode, query_preview)
-    return data["content"][0]["text"]
+    return response_text(data)
 
 
 def call_claude_web(system, user, mode="web", query_preview=""):

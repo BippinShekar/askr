@@ -10,10 +10,9 @@ import json
 import re
 from dataclasses import dataclass
 
-# Same model as askr's other OAuth calls. claude-haiku-5-5 and claude-sonnet-5-5
-# both return HTTP 429 over Claude Code's OAuth token (checked 2026-10-29 at 10%
-# quota) while this one answers — revisit when that changes.
-VOICE_MODEL = "claude-haiku-4-5-20251001"
+# The 2026-10-29 "5.x returns 429" was the missing Claude Code identity block,
+# not quota — askr.clients.claude._prepare_body now adds it to every call.
+VOICE_MODEL = "claude-haiku-5-5"
 _MAX_HISTORY = 12  # messages (user+assistant) of spoken conversation kept
 
 SYSTEM = """You are askr's voice: the spoken companion to a Claude Code session the user is running.

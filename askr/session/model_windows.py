@@ -19,6 +19,11 @@ _CACHE_PATH = os.path.expanduser("~/.config/askr/model_context_windows.json")
 # genuine cache miss, so this seed goes stale gracefully instead of silently
 # wrong (unlike monitor.py's old hardcoded dict, which had no correction path).
 _SEED = {
+    "claude-fable-5-2":   1_000_000,
+    "claude-opus-5-6":    1_000_000,
+    "claude-opus-5-5":    1_000_000,
+    "claude-sonnet-5-6":  1_000_000,
+    "claude-haiku-5-5":   1_000_000,
     "claude-fable-5":     1_000_000,
     "claude-mythos-5":    1_000_000,
     "claude-opus-4-8":    1_000_000,

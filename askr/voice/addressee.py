@@ -59,7 +59,7 @@ class Addressee:
         self._checks.append(self.clock())
         context = f'The assistant last said: "{last_said}"\n' if last_said else ""
         try:
-            data = self._post({"model": VOICE_MODEL, "max_tokens": 3, "system": SYSTEM,
+            data = self._post({"model": VOICE_MODEL, "max_tokens": 8, "system": SYSTEM,
                                "messages": [{"role": "user", "content": f'{context}Line heard: "{text}"'}]},
                               "voice_addressee", text[:80])
         except Exception:

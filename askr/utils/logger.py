@@ -7,6 +7,8 @@ LOG_PATH = os.path.join(os.path.expanduser("~/.config/askr"), "usage.log")
 ERROR_LOG_PATH = os.path.join(os.path.expanduser("~/.config/askr"), "error.log")
 
 COST_TABLE = {
+    "claude-haiku-5-5":          {"input": 0.10,  "output":  0.50},
+    "claude-sonnet-5-6":         {"input": 2.00,  "output": 10.00},
     "claude-haiku-4-5-20251001": {"input": 1.00,  "output":  5.00},
     "claude-sonnet-4-6":         {"input": 3.00,  "output": 15.00},
     "gpt-4o-mini":               {"input": 0.15,  "output":  0.60},
