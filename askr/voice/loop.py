@@ -151,17 +151,26 @@ class VoiceLoop:
         if not text:
             self.display.line("ignored", "  (heard sound, no words)")
             return
-        if notes.active() and self.gate.match(text) is None:
-            # Dictation: everything heard goes into the note, no wake word, no
-            # Claude — except lines addressed to askr, which are still commands.
+        dictating = notes.active()
+        if dictating and self.gate.match(text) is None:
+            # Dictation: everything heard goes into the note / the app, no wake
+            # word, no Claude — except lines addressed to askr, still commands.
+            typing = dictating.get("mode") == "type"
             if notes.wants_stop(text):
                 notes.stop()
-                self.display.line("askr", "Stopped taking notes.")
-                self._speak("Stopped taking notes.")
+                self.display.line("askr", "Stopped dictation.")
+                self._speak("Stopped.")
+            elif typing and notes.wants_send(text):
+                result = mac.press_return(dictating.get("app") or "")
+                self.display.line("notes" if result == "sent" else "error", f"  ⏎ {result}")
             elif notes.append(text):
                 self.display.line("notes", text)
             else:
-                self.display.line("error", f"  couldn't write to Notes: {text}")
+                why = notes.last_error if typing else "couldn't write to Notes"
+                self.display.line("error", f"  {why}: {text}")
+                if typing and notes.last_error:
+                    notes.stop()  # don't keep failing silently on every line
+                    self._speak(notes.last_error)
             return
         in_conversation = self.gate.is_open(self.clock())
         woke = self.gate.match(text) is not None
@@ -227,11 +236,12 @@ class VoiceLoop:
                 return  # approving needs no words: it just runs
         if notes.active() and notes.wants_stop(command):
             notes.stop()
-            self.display.line("askr", "Stopped taking notes.")
-            self._speak("Stopped taking notes.")
+            self.display.line("askr", "Stopped dictation.")
+            self._speak("Stopped.")
             return
-        if notes.wants_start(command):
-            self.start_dictation()
+        target = notes.start_target(command)
+        if target:
+            self.start_dictation(mode=target[0], app=target[1])
             return
         self.retarget(force=True)  # the terminal focused now, not 10s ago
         self._status("thinking")
@@ -265,7 +275,7 @@ class VoiceLoop:
             "session_status": self._tool_session_status,
             "send_to_session": self._tool_send,
             "open_url": self._tool_open_url,
-            "start_dictation": lambda inp: (self.start_dictation(speak=False), "dictation started; Notes is open")[1],
+            "start_dictation": lambda inp: self._tool_start_dictation(inp),
             "delegate_task": self._tool_delegate,
             "answer_permission": lambda inp: self.answer_permission(str(inp.get("decision") or "")),
             "open_terminal": self._tool_open_terminal,
@@ -278,6 +288,13 @@ class VoiceLoop:
             "clipboard": lambda inp: mac.clipboard(inp.get("text")),
             "run_on_mac": self._tool_run_on_mac,
         }
+
+    def _tool_start_dictation(self, inp: dict) -> str:
+        where = str(inp.get("into") or "").strip()
+        if not where or where.lower() in ("notes", "apple notes"):
+            return self.start_dictation(speak=False)
+        app = "" if where.lower() in ("here", "front", "current", "this") else where
+        return self.start_dictation(speak=False, mode="type", app=app)
 
     def _tool_session_status(self, inp: dict) -> str:
         if not self.transcript_path:
@@ -398,11 +415,32 @@ class VoiceLoop:
         return ("started in the background" + (f" inside {os.path.basename(cwd)}" if cwd else "")
                 + "; its result will be spoken when it finishes")
 
-    def start_dictation(self, speak: bool = True):
-        title = notes.start(self.clock())  # also opens Notes on the new note
+    def start_dictation(self, speak: bool = True, mode: str = "notes", app: str = "") -> str:
+        """Start dictating into Notes, a named app, or the app in front; returns what happened."""
+        if mode == "type" and app:
+            real = mac.resolve_app(app)
+            if not real and not mac.open_app(app).startswith("error"):
+                time.sleep(1.5)
+                real = mac.resolve_app(app)
+            if not real:
+                msg = f"I couldn't find {app} open."
+                self.display.line("error", f"  {msg}")
+                if speak:
+                    self._speak(msg)
+                return f"error: {app!r} isn't open and couldn't be opened"
+            app = real
+        title = notes.start(self.clock(), mode=mode, app=app)
+        if mode == "type":
+            where = app or "the app in front"
+            self.display.line("askr", f"Typing what you say into {where}. “Send it” presses Return; "
+                                      f"“stop dictation” ends it.")
+            if speak:
+                self._speak(f"Go ahead, typing into {app}." if app else "Go ahead, I'll type it where you are.")
+            return f"dictation started, typing into {where}"
         self.display.line("askr", f"Taking notes in Notes → “{title}”. Say “stop taking notes” to end.")
         if speak:
             self._speak("Taking notes. Say stop taking notes when you're done.")
+        return "dictation started; Notes is open"
 
     def speak_events(self):
         """Say it when a session is blocked on the user (askr/voice/events.py)."""

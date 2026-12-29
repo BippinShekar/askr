@@ -1,10 +1,16 @@
 """
-Dictation into Apple Notes: "askr, transcribe what I say into Notes".
+Dictation: everything said goes somewhere, no wake word needed, until "stop
+dictation" (or "stop taking notes" / "stop typing").
 
-While on, every utterance — no wake word needed — is appended to one note,
-one paragraph per utterance, as soon as it's transcribed. "Stop taking
-notes" (or "stop dictation") ends it. State lives in voice_notes.json so
-`askr voice notes on|off` and the voice command agree.
+  mode "notes"  "transcribe what I say into Notes" — one Apple Notes note,
+                a paragraph per utterance.
+  mode "type"   "type what I say", "dictate into WhatsApp", "transcribe this
+                in Chrome" — pasted where the cursor is in that app, or in
+                whatever app is in front (askr/voice/mac.py type_text).
+                "Send it" presses Return (a chat message).
+
+State lives in voice_notes.json so `askr voice notes on|off` and the voice
+command agree.
 """
 
 import html
@@ -19,15 +25,48 @@ STATE_PATH = os.path.expanduser("~/.config/askr/voice_notes.json")
 # 2026-11-01: left on, it silently swallowed every later "askr …" (and a
 # YouTube video) into the note for half an hour.
 IDLE_SECS = 300.0
+last_error = ""  # why the last append failed in type mode (e.g. no Accessibility permission)
 
 _START_RE = re.compile(r"\b(notes? app|into notes|in notes|onto notes|to notes|take notes|"
-                       r"taking notes|start dictat\w*)\b", re.I)
+                       r"taking notes)\b", re.I)
 _START_VERB_RE = re.compile(r"\b(transcrib\w*|dictat\w*|write|type|take|put|jot|note)\b", re.I)
-_STOP_RE = re.compile(r"\b(stop|end|quit|finish|done)\b.{0,20}\b(notes?|dictat\w*|transcrib\w*)\b", re.I)
+_STOP_RE = re.compile(r"\b(stop|end|quit|finish|done)\b.{0,20}\b(notes?|dictat\w*|transcrib\w*|typing)\b", re.I)
+# Typing anywhere needs a dictation word or "what I say" — "write the tests in
+# python" must stay an ordinary request.
+_TYPE_INTENT_RE = re.compile(r"\b(dictat\w*|transcrib\w*|what i(?:'m| am)? (?:say|saying|speak|speaking)|"
+                             r"as i (?:say|speak|talk)|type (?:this|for me|what))\b", re.I)
+_TYPE_APP_RE = re.compile(r"\b(?:into|in|on|onto|to)\s+(?:the\s+)?([A-Za-z][\w.&' -]{1,30}?)"
+                          r"(?:\s+(?:app|window|chat|tab))?\s*(?:[.,!?]|$)", re.I)
+_HERE_WORDS = {"here", "this", "it", "this app", "this window", "the front app", "whatever is open",
+               "what i say", "what i'm saying"}
+_SEND_RE = re.compile(r"^\W*(send|send it|send that|hit enter|press enter)\W*$", re.I)
+
+
+def start_target(command: str):
+    """("notes", "") or ("type", app — "" for the app in front), or None."""
+    if wants_stop(command):
+        return None
+    if _START_RE.search(command) and _START_VERB_RE.search(command):
+        return ("notes", "")
+    if not _TYPE_INTENT_RE.search(command):
+        return None
+    if re.search(r"\b(jot\w*|notes?)\b", command, re.I):
+        return ("notes", "")  # "jot down what I say" is a note, not typing
+    app = ""
+    m = _TYPE_APP_RE.search(command)
+    if m:
+        app = m.group(1).strip().rstrip("'")
+        if app.lower() in _HERE_WORDS or app.lower().startswith(("what ", "it ")):
+            app = ""
+    return ("type", app)
 
 
 def wants_start(command: str) -> bool:
-    return bool(_START_RE.search(command) and _START_VERB_RE.search(command)) and not wants_stop(command)
+    return start_target(command) is not None
+
+
+def wants_send(text: str) -> bool:
+    return bool(_SEND_RE.match(text or ""))
 
 
 def wants_stop(text: str) -> bool:
@@ -47,12 +86,23 @@ def active(now: float | None = None) -> dict | None:
     return state
 
 
-def start(now: float | None = None) -> str:
-    title = time.strftime("askr dictation — %Y-%m-%d %H:%M", time.localtime(now))
+def start(now: float | None = None, mode: str = "notes", app: str = "") -> str:
+    """Start dictating; returns where it goes ("askr dictation — …" note title,
+    or "typing into WhatsApp")."""
+    if mode == "type":
+        title = f"typing into {app}" if app else "typing into the app in front"
+    else:
+        title = time.strftime("askr dictation — %Y-%m-%d %H:%M", time.localtime(now))
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
     with open(STATE_PATH, "w") as f:
-        json.dump({"title": title, "started": now or time.time(), "last": now or time.time()}, f)
-    _osascript(_script(title, "", create_only=True))
+        json.dump({"title": title, "mode": mode, "app": app,
+                   "started": now or time.time(), "last": now or time.time()}, f)
+    if mode == "type":
+        if app:
+            from askr.voice import mac
+            mac.open_app(app)  # bring it forward so the user sees where it goes
+    else:
+        _osascript(_script(title, "", create_only=True))
     return title
 
 
@@ -67,7 +117,14 @@ def append(text: str) -> bool:
     state = active()
     if not state or not text.strip():
         return False
-    ok = _osascript(_script(state["title"], f"<div>{html.escape(text.strip())}</div>"))
+    if state.get("mode") == "type":
+        from askr.voice import mac
+        result = mac.type_text(text.strip() + " ", state.get("app") or "")
+        global last_error
+        last_error = "" if not result.startswith("error") else result.removeprefix("error: ")
+        ok = not last_error
+    else:
+        ok = _osascript(_script(state["title"], f"<div>{html.escape(text.strip())}</div>"))
     if ok:
         state["last"] = time.time()
         try:

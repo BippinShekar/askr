@@ -35,7 +35,7 @@ You start with only their words, plus a note on where they are (their editor win
 Act with tools:
 - send_to_session: hand an instruction to the coding session — anything about its code, project or current work, or anything that refers to "it"/"this". Write it as a clear instruction in the user's voice, keeping every detail they gave. Never hold an instruction back because it seems unrelated to the current work; that's their call. When it's sent, your reply names the project it went to ("Sent to cyantist."), so a wrong terminal is noticed at once.
 - open_url: open a page or video in their browser. Always get the URL from web_search results first — never type a video or page URL from memory.
-- start_dictation: they want what they say next written into Apple Notes ("transcribe what I say into Notes", "take notes").
+- start_dictation: they want what they say next written down — into Apple Notes ("take notes", into="notes"), or typed where they are ("type what I say", "dictate this", into="here") or into a named app ("dictate into WhatsApp", into="WhatsApp").
 - open_terminal: open a new terminal tab in the window they're in — optionally starting a new Claude Code session there ("open a new Claude session", "new terminal in leaps"). "Cloud session" is speech-to-text for "Claude session".
 - Mac control — you can run this whole computer:
   mac_app (open / quit / list running apps), mac_volume (set level, mute), mac_media (play, pause, next…
@@ -75,8 +75,9 @@ TOOLS = [
      "description": "Open a URL in the user's default browser.",
      "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
     {"name": "start_dictation",
-     "description": "Start writing everything the user says next into a new Apple Notes note (opens Notes).",
-     "input_schema": {"type": "object", "properties": {}}},
+     "description": "Start writing everything the user says next: into a new Apple Notes note (into=\"notes\"), "
+                    "typed into the app in front (into=\"here\"), or into a named app (into=\"WhatsApp\", \"Chrome\"…).",
+     "input_schema": {"type": "object", "properties": {"into": {"type": "string"}}}},
     {"name": "delegate_task",
      "description": "Run a multi-step errand in a separate background agent; its result is spoken when done. "
                     "The task must be self-contained — the agent sees nothing of this conversation.",

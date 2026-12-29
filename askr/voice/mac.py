@@ -103,6 +103,66 @@ def clipboard(text: str | None = None) -> str:
     return "copied to the clipboard"
 
 
+_ACCESSIBILITY_HINT = ("error: macOS won't let askr type into other apps. Turn on Cursor (or the app "
+                       "running askr) in System Settings → Privacy & Security → Accessibility.")
+
+
+def resolve_app(spoken: str) -> str:
+    """The real name of a running app the user named ("chrome" -> "Google
+    Chrome", "whatsapp" -> "WhatsApp"), or "" if none matches. Addressing an
+    app by a wrong name makes AppleScript pop a "Where is …?" dialog."""
+    want = (spoken or "").strip().lower()
+    if not want:
+        return ""
+    listing = running_apps()
+    names = [] if listing.startswith("error") else [n.strip() for n in listing.split(",")]
+    for n in names:
+        if n.lower() == want:
+            return n
+    hits = [n for n in names if want in n.lower() or n.lower() in want]
+    return min(hits, key=len) if hits else ""
+
+
+def frontmost_app() -> str:
+    ok, out = _osa('tell application "System Events" to get name of first application process whose frontmost is true')
+    return out if ok else ""
+
+
+def type_text(text: str, app: str = "") -> str:
+    """Insert `text` where the cursor is in `app` (default: whatever is in
+    front) — Notes, WhatsApp, a Chrome text box, anything. Pastes rather than
+    typing key by key, the way dictation apps do: instant, and any language
+    or emoji survives. The clipboard's text is put back afterwards."""
+    if not text:
+        return "error: nothing to type"
+    import time as _time
+    try:
+        old = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=_TIMEOUT).stdout
+    except Exception:
+        old = None
+    subprocess.run(["pbcopy"], input=text, text=True, timeout=_TIMEOUT)
+    script = (f"tell application {_q(app)} to activate\ndelay 0.3\n" if app else "")
+    script += 'tell application "System Events" to keystroke "v" using command down'
+    ok, out = _osa(script)
+    _time.sleep(0.35)  # let the target read the clipboard before it's restored
+    if old is not None:
+        subprocess.run(["pbcopy"], input=old, text=True, timeout=_TIMEOUT)
+    if ok:
+        return f"typed into {app or frontmost_app() or 'the app in front'}"
+    if "1002" in out or "not allowed" in out.lower() or "assistive" in out.lower():
+        return _ACCESSIBILITY_HINT
+    return f"error: {out[:200]}"
+
+
+def press_return(app: str = "") -> str:
+    """Send what was dictated (a chat message): Return in `app` or the front app."""
+    script = (f"tell application {_q(app)} to activate\ndelay 0.2\n" if app else "")
+    ok, out = _osa(script + 'tell application "System Events" to key code 36')
+    if ok:
+        return "sent"
+    return _ACCESSIBILITY_HINT if ("1002" in out or "not allowed" in out.lower()) else f"error: {out[:200]}"
+
+
 def notify(title: str, message: str = "") -> str:
     ok, out = _osa(f"display notification {_q(message)} with title {_q(title)}")
     return "notification shown" if ok else f"error: {out}"
