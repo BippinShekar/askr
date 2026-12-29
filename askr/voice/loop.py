@@ -581,6 +581,13 @@ class VoiceLoop:
         if not seg or not seg.active:
             return
         now = self.clock()
+        # Live preview only when someone is actually talking to askr: in a
+        # conversation, push-to-talk or dictation. Waiting for the wake word
+        # it's pure cost — measured 2026-12-29, with a video playing the
+        # preview alone kept ~1 core busy nonstop. The wake word is still
+        # caught by the full transcription when the utterance ends.
+        if not (self.gate.is_open(now) or self._ptt is not None or notes.active()):
+            return
         if now - self._last_partial < _PARTIAL_EVERY_SECS:
             return
         self._last_partial = now
