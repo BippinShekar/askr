@@ -159,49 +159,102 @@ def _block_tool(reason: str):
     sys.exit(2)
 
 
-def extract_bash_paths(command: str) -> list:
-    """Extract high-confidence filesystem path candidates from a shell command string.
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", ";;", "|&"}
+_WRITE_REDIRECTS = {">", ">>", "&>", "&>>", ">|"}
+_SHELLS = {"bash", "sh", "zsh", "dash"}
 
-    Conservative by design (see roadmap.md "Conservative detection" principle —
-    only fire when confidence is high, stay silent if ambiguous): we do NOT
-    attempt to parse shell syntax. We only return tokens that are unambiguous:
-      - absolute paths (start with "/")
-      - home-relative paths (start with "~")
-      - explicit parent-dir escapes (start with "..")
 
-    Tokens that look like flags ("-rf", "--output=x"), env-var assignments
-    ("FOO=/bar"), URLs ("https://..."), or plain relative/bare words (which
-    could be in-repo paths, package names, branch names, etc.) are skipped —
-    a false positive here directly blocks a real Bash call, so we err toward
-    letting ambiguous tokens through.
-    """
+def _strip_heredocs(command: str) -> str:
+    """Drop heredoc bodies: they're data fed to a program (a python script, a
+    file's text), not paths this command touches. Found 2026-12-23: a python
+    heredoc whose docstring mentioned '/CLAUDE.md).' was blocked as a write there."""
+    lines, out, i = command.split("\n"), [], 0
+    while i < len(lines):
+        out.append(lines[i])
+        m = _HEREDOC_RE.search(lines[i])
+        i += 1
+        if m:
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                i += 1
+            i += 1  # the terminator line
+    return "\n".join(out)
+
+
+def _shell_segments(command: str) -> list:
+    """Split a command into simple commands (lists of words), honoring quotes
+    and splitting on ; && || | & and newlines even with no space around them.
+    Plain shlex.split kept `askr;` from `cd ~/x/askr; ls` as one token, which
+    then "resolved" outside the repo and blocked a read."""
     if not command:
         return []
-
+    text = _strip_heredocs(command).replace("\n", " ; ")
     try:
-        tokens = shlex.split(command, posix=True)
+        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
     except ValueError:
-        # Unbalanced quotes or similar — fall back to a naive split rather
-        # than fail; still conservative since we only match unambiguous tokens.
-        tokens = command.split()
-
-    candidates = []
+        tokens = text.split()
+    segments, current = [], []
     for tok in tokens:
-        if not tok:
-            continue
-        if tok.startswith("-"):
-            # Option/flag, e.g. -rf, --output=/tmp/x — not a bare path
-            continue
-        if "://" in tok:
-            # URL, e.g. https://example.com/path
-            continue
-        head = tok.split("/", 1)[0]
-        if "=" in head:
-            # Env-var assignment, e.g. FOO=/bar cmd — ambiguous, skip
-            continue
-        if tok.startswith("/") or tok.startswith("~") or tok.startswith(".."):
-            candidates.append(tok)
+        if tok in _SEPARATORS:
+            segments.append(current)
+            current = []
+        else:
+            current.append(tok)
+    segments.append(current)
+    return [s for s in segments if s]
 
+
+def _command_index(tokens: list):
+    for i, tok in enumerate(tokens):
+        if tok.startswith("-") or "=" in tok.split("/", 1)[0]:
+            continue
+        return i
+    return None
+
+
+def _shell_script(tokens: list, idx: int):
+    """The script of `bash|zsh|sh [-l] -c '<script>'`, else None."""
+    if os.path.basename(tokens[idx]) not in _SHELLS:
+        return None
+    for j in range(idx + 1, len(tokens) - 1):
+        if tokens[j].startswith("-") and "c" in tokens[j][1:] and not tokens[j].startswith("--"):
+            return tokens[j + 1]
+    return None
+
+
+def _looks_like_path(tok: str) -> bool:
+    if not tok or tok.startswith("-") or "://" in tok:
+        return False
+    if any(c.isspace() for c in tok) or "$" in tok:
+        return False  # a quoted pattern or script ('/hey Nova/,$p'), not a path
+    if "=" in tok.split("/", 1)[0]:
+        return False  # FOO=/bar
+    return tok.startswith("/") or tok.startswith("~") or tok.startswith("..")
+
+
+def extract_bash_paths(command: str) -> list:
+    """High-confidence filesystem path arguments in a shell command.
+
+    Conservative by design (roadmap.md "Conservative detection": a false
+    positive blocks a real Bash call). Only absolute, ~-relative and ../
+    tokens count; the program itself (/bin/zsh), flags, URLs, env
+    assignments, quoted patterns and heredoc bodies don't. `sh -c '<script>'`
+    is looked into.
+    """
+    candidates = []
+    for tokens in _shell_segments(command):
+        idx = _command_index(tokens)
+        if idx is None:
+            continue
+        script = _shell_script(tokens, idx)
+        if script is not None:
+            candidates.extend(extract_bash_paths(script))
+            continue
+        for tok in tokens[idx + 1:]:
+            if _looks_like_path(tok):
+                candidates.append(tok)
     return candidates
 
 
@@ -220,6 +273,10 @@ _READ_ONLY_COMMANDS = {
     "which", "type", "nl", "column", "sort", "uniq", "cut", "tr", "comm",
     "lsof", "ps", "pgrep", "env", "date", "whoami", "id", "uname",
     "echo", "printf", "true", "false",
+    # Change or inspect shell state only. A write after `cd /elsewhere &&`
+    # still has the cd path checked, because the write segment isn't read-only.
+    "cd", "pushd", "popd", "sleep", "test", "[", "command", "mdls", "mdfind",
+    "plutil", "defaults", "sw_vers", "otool", "codesign", "spctl", "lipo",
 }
 _WRITE_COMMANDS = {
     "rm", "mv", "cp", "tee", "dd", "shred", "chmod", "chown", "chgrp",
@@ -229,91 +286,69 @@ _GIT_READ_SUBCOMMANDS = {
     "log", "show", "diff", "status", "blame", "ls-files",
     "rev-parse", "remote", "describe", "shortlog", "reflog", "cat-file",
 }
-_REDIRECT_RE = re.compile(r"^\d*>>?&?\d*$|^&>>?$")
-# Fd-to-fd duplication (`2>&1`, `>&2`, ...) matches _REDIRECT_RE too but never
-# touches a filesystem path — it's the standard "merge stderr into stdout"
-# idiom, not a write. Must be excluded or every `cmd ... 2>&1` (extremely
-# common) gets misclassified as a write.
-_FD_DUP_RE = re.compile(r"^\d*>>?&\d+$")
 _GIT_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+_HARMLESS_TARGETS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
+
+
+def _redirect_targets(tokens: list) -> list:
+    """Files this simple command writes by redirection (`> f`, `>> f`, `&> f`).
+    `2>&1` / `>&2` duplicate a descriptor and write no file."""
+    out = []
+    for i, tok in enumerate(tokens):
+        if tok in _WRITE_REDIRECTS and i + 1 < len(tokens):
+            out.append(tokens[i + 1])
+        elif tok == ">&" and i + 1 < len(tokens) and not tokens[i + 1].isdigit() and tokens[i + 1] != "-":
+            out.append(tokens[i + 1])
+    return [t for t in out if t not in _HARMLESS_TARGETS]
 
 
 def _is_read_only_bash(command: str) -> bool:
-    """True only if every top-level segment of `command` is confidently
-    read-only — used to exempt Bash reads from the cross-repo boundary check
-    below. Write/Edit/MultiEdit are unaffected by this and stay blocked
-    unconditionally cross-repo; those tools have no read mode to exempt.
+    """True only if every simple command in `command` is confidently
+    read-only — used to exempt Bash reads from the cross-repo check.
+    Write/Edit/MultiEdit are unaffected by this.
 
-    Conservative by design, same posture as extract_bash_paths: anything not
-    explicitly recognized as read-only — an unrecognized command, `python -c`,
-    `xargs`, a redirect — falls through to "not read-only" and the existing
-    write-blocking behavior applies unchanged. Known gap: doesn't parse
-    redirects/writes embedded inside a quoted script argument (a `python -c
-    "...open('x','w')..."` or an awk `print > "file"` clause) — those still
-    fall through to "ambiguous" and get blocked, since the leading command
-    (python/awk) itself isn't on the read-only list.
-
-    Tokenizes the ENTIRE command once with shlex (which honors quoting) and
-    splits into segments on operator *tokens* — not a regex split on the raw
-    string, which used to shatter a quoted argument containing a literal `|`
-    (e.g. `grep -E "foo|bar"`) into bogus fragments and misclassify the whole
-    command as a write.
+    Conservative: anything not recognized as read-only — an unknown program,
+    `python -c`, `xargs`, a redirect into a file — is "not read-only" and
+    gets the write check. `sh -c '<script>'` is judged by its script.
     """
     if not command:
         return True
-    try:
-        all_tokens = shlex.split(command, posix=True)
-    except ValueError:
-        all_tokens = command.split()
-
-    segments, current = [], []
-    for tok in all_tokens:
-        if tok in ("|", ";", "&&", "||", "&"):
-            segments.append(current)
-            current = []
-        else:
-            current.append(tok)
-    segments.append(current)
-
-    for tokens in segments:
-        if not tokens:
+    for tokens in _shell_segments(command):
+        if _redirect_targets(tokens):
+            return False
+        idx = _command_index(tokens)
+        if idx is None:
+            return False
+        cmd = os.path.basename(tokens[idx])
+        args = tokens[idx:]
+        script = _shell_script(tokens, idx)
+        if script is not None:
+            if not _is_read_only_bash(script):
+                return False
             continue
-        if any(_REDIRECT_RE.match(tok) and not _FD_DUP_RE.match(tok) for tok in tokens):
-            return False
-
-        cmd = None
-        for tok in tokens:
-            if tok.startswith("-") or "=" in tok.split("/", 1)[0]:
-                continue
-            cmd = os.path.basename(tok)
-            break
-        if cmd is None:
-            return False
-
         if cmd == "find":
-            if any(t in ("-delete", "-exec", "-execdir") for t in tokens):
+            if any(t in ("-delete", "-exec", "-execdir") for t in args):
                 return False
             continue
         if cmd == "sed":
-            if any(t == "-i" or t == "--in-place" or t.startswith("-i") for t in tokens):
+            if any(t == "--in-place" or t.startswith("-i") for t in args):
                 return False
             continue
         if cmd == "perl":
-            if any(t == "-i" or t.startswith("-i") for t in tokens):
+            if any(t.startswith("-i") for t in args):
                 return False
             continue
         if cmd in ("curl", "wget"):
-            if any(t in ("-o", "-O", "--output") or t.startswith("-o") for t in tokens):
+            if any(t in ("-o", "-O", "--output") or t.startswith("-o") for t in args):
                 return False
             continue
         if cmd == "git":
             # Skip global flags before the subcommand — including -C/-c, which
-            # (unlike most flags here) consume a separate following token
-            # (`git -C /some/path log`), not just an attached `--flag=value`.
+            # consume a separate following token (`git -C /some/path log`).
             sub = None
             i = 1
-            while i < len(tokens):
-                t = tokens[i]
+            while i < len(args):
+                t = args[i]
                 if t in _GIT_VALUE_FLAGS:
                     i += 2
                     continue
@@ -324,12 +359,10 @@ def _is_read_only_bash(command: str) -> bool:
                 break
             if sub in _GIT_READ_SUBCOMMANDS:
                 continue
-            return False  # unrecognized/mutating git subcommand — ambiguous, block
+            return False
         if cmd in _READ_ONLY_COMMANDS:
             continue
-        if cmd in _WRITE_COMMANDS:
-            return False
-        return False  # unrecognized command (python, xargs, bash -c, ...) — ambiguous, block
+        return False  # a write command, or unrecognized (python, xargs, ...) — ambiguous
     return True
 
 
@@ -346,7 +379,7 @@ def find_cross_repo_bash_path(command: str, project_root: str):
         return None
 
     for candidate in extract_bash_paths(command):
-        if "askr_state" in candidate or ".claude" in candidate:
+        if "askr_state" in candidate or ".claude" in candidate or candidate in _HARMLESS_TARGETS:
             continue
         try:
             abs_candidate = _resolve_bash_path(candidate)
@@ -360,15 +393,154 @@ def find_cross_repo_bash_path(command: str, project_root: str):
     return None
 
 
-def _handle_bash(tool_input: dict):
+# ---------------------------------------------------------------------------
+# Explicit permission for a cross-repo read/write
+# ---------------------------------------------------------------------------
+# User rule 2026-12-29: when they've explicitly asked for work outside the
+# repo, the guard must let it through instead of blocking it three times.
+# Permission = their latest message names the target folder (its name or
+# path), or `askr guard allow <path>`. Once granted in a session it holds for
+# the rest of that session.
+
+_CROSS_REPO_ALLOW_PATH = os.path.expanduser("~/.config/askr/cross_repo_allow.json")
+_HOME = os.path.expanduser("~")
+
+
+def _target_root(abs_path: str) -> str:
+    """The folder a permission covers: the git repo holding `abs_path`, else
+    the first two levels under $HOME (or /), e.g. ~/.config/askr."""
+    probe = abs_path
+    while probe and probe != os.path.dirname(probe):
+        if os.path.exists(os.path.join(probe, ".git")):
+            if probe != _HOME:
+                return probe
+            break
+        probe = os.path.dirname(probe)
+    base = _HOME if abs_path.startswith(_HOME + os.sep) else os.sep
+    parts = os.path.relpath(abs_path, base).split(os.sep)
+    return os.path.join(base, *parts[:2])
+
+
+def _load_allow() -> dict:
+    try:
+        with open(_CROSS_REPO_ALLOW_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_allow(data: dict):
+    try:
+        os.makedirs(os.path.dirname(_CROSS_REPO_ALLOW_PATH), exist_ok=True)
+        tmp = _CROSS_REPO_ALLOW_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, _CROSS_REPO_ALLOW_PATH)
+    except Exception:
+        pass
+
+
+def allow_always(path: str) -> str:
+    """`askr guard allow <path>`: permit that folder from every session."""
+    root = _target_root(os.path.realpath(os.path.abspath(os.path.expanduser(path))))
+    data = _load_allow()
+    always = data.setdefault("always", [])
+    if root not in always:
+        always.append(root)
+    _save_allow(data)
+    return root
+
+
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _last_user_text(transcript_path: str) -> str:
+    """The user's latest typed message in this session's transcript."""
+    if not transcript_path or not os.path.exists(transcript_path):
+        return ""
+    try:
+        with open(transcript_path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 2_000_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        if entry.get("type") != "user" or entry.get("isMeta"):
+            continue
+        content = (entry.get("message") or {}).get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                continue
+            text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        else:
+            continue
+        text = text.strip()
+        if text and not text.startswith("[Request interrupted"):
+            return text
+    return ""
+
+
+def _mentions(text: str, root: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    forms = {root, root.replace(_HOME, "~", 1)}
+    if any(f.lower() in low for f in forms):
+        return True
+    name = os.path.basename(root.rstrip(os.sep)).lstrip(".")
+    if len(name) < 3 or name.lower() in ("users", "desktop", "documents", "downloads", "library", "tmp", "private"):
+        return False
+    return re.search(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", low) is not None
+
+
+def _user_permitted(abs_path: str, payload: dict) -> bool:
+    """Has the user explicitly allowed work in the folder holding `abs_path`?"""
+    try:
+        root = _target_root(abs_path)
+        data = _load_allow()
+        sid = str((payload or {}).get("session_id") or "")
+        granted = list(data.get("always") or []) + list((data.get("sessions") or {}).get(sid) or [])
+        if any(_under(abs_path, g) for g in granted):
+            return True
+        if _mentions(_last_user_text((payload or {}).get("transcript_path") or ""), root):
+            if sid:
+                sessions = data.setdefault("sessions", {})
+                if root not in sessions.setdefault(sid, []):
+                    sessions[sid].append(root)
+                _save_allow(data)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _cross_repo_block_message(target: str, project_root: str, abs_target: str) -> str:
+    root = _target_root(abs_target)
+    return (
+        f"Cross-repo write blocked: {target} is outside the current project root ({project_root}). "
+        f"If the user explicitly asked for work in {root}, ask them to confirm by naming that folder "
+        f"in their next message (or to run `askr guard allow {root}`); it is then allowed for this session. "
+        f"Do not retry this with another tool or a workaround."
+    )
+
+
+def _handle_bash(tool_input: dict, payload: dict = None):
     """Cross-repo boundary check for Bash commands.
 
     Bash's tool_input carries an opaque shell command string rather than a
     file_path, so it bypasses the Write/Edit file_path check entirely. This
-    mirrors that check's logic (same project_root computation, same
-    askr_state/.claude skip, same block message style) but operates on paths
-    extracted from the command string. Wrapped in try/except and fails open,
-    matching the existing cross-repo check's style exactly.
+    mirrors that check's logic on paths extracted from the command. Reads are
+    exempt; a folder the user explicitly permitted is exempt. Fails open.
     """
     if _cross_repo_allowed():
         return
@@ -382,11 +554,12 @@ def _handle_bash(tool_input: dict):
             return
         offending = find_cross_repo_bash_path(command, project_root)
         if offending:
-            _block_tool(
-                f"Cross-repo write blocked: {offending} is outside the current project root "
-                f"({project_root}). This session is scoped to that project. "
-                f"Open a session in the target repository to make changes there."
-            )
+            abs_target = _resolve_bash_path(offending)
+            if _user_permitted(abs_target, payload or {}):
+                return
+            _block_tool(_cross_repo_block_message(offending, project_root, abs_target))
+    except SystemExit:
+        raise
     except Exception:
         pass
 
@@ -407,7 +580,7 @@ def main():
     # the write_count/batch/shared-interface trigger pipeline below is
     # Write/Edit-specific and doesn't apply conceptually to shell commands.
     if tool_name == "Bash":
-        _handle_bash(tool_input)
+        _handle_bash(tool_input, payload)
         sys.exit(0)
 
     # Only care about write/edit operations
@@ -448,12 +621,9 @@ def main():
             and not abs_file.startswith(abs_root + os.sep) and abs_file != abs_root
             and not _is_scratch_path(abs_file)
             and not _cross_repo_allowed()
+            and not _user_permitted(abs_file, payload)
         ):
-            _block_tool(
-                f"Cross-repo write blocked: {file_path} is outside the current project root "
-                f"({project_root}). This session is scoped to that project. "
-                f"Open a session in the target repository to make changes there."
-            )
+            _block_tool(_cross_repo_block_message(file_path, project_root, abs_file))
     except Exception:
         pass
 

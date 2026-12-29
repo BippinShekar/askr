@@ -1887,6 +1887,16 @@ def cmd_guard(args: list):
     """
     sub = args[0] if args else ""
 
+    if sub == "allow":
+        # Cross-repo permission for every session (askr guard allow <folder>).
+        if len(args) < 2:
+            console.print("\n  [red]usage: askr guard allow <folder>[/red]\n")
+            return
+        from askr.hooks.pre_tool_use import allow_always
+        root = allow_always(args[1])
+        console.print(f"\n  [green]✓[/green] cross-repo reads/writes allowed in {root}\n")
+        return
+
     try:
         with open(_GUARD_BLOCKS_PATH) as f:
             blocks = json.load(f)
