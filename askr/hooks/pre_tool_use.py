@@ -366,30 +366,338 @@ def _is_read_only_bash(command: str) -> bool:
     return True
 
 
-def find_cross_repo_bash_path(command: str, project_root: str):
-    """Return the first candidate path in `command` that resolves outside
-    `project_root`, or None if the command is clean (or unparseable).
+# ---------------------------------------------------------------------------
+# Write-target detection (2026-12-29 rewrite)
+# ---------------------------------------------------------------------------
+# The old check treated a command as a write unless every part of it was a
+# known read, and then counted EVERY path in it as a write target. So
+# `ls /opt/homebrew/opt`, `cat ~/.codex/config.toml`, `../.venv/bin/python`,
+# `unzip -l ~/Downloads/x.zip`, `sed '/^asyncio.run/d'`, a `for … do` loop,
+# all got blocked (17 false blocks across grid/askr sessions in one day; zero
+# real cross-repo writes). Now: find only what the command actually writes —
+# redirects, rm/mv/cp/…, sed -i, curl -o, unzip/tar extract, git writes —
+# following `cd` and `VAR=` within the command. Anything else (reads, unknown
+# programs, interpreters) is allowed. Known, accepted gap: writes made from
+# inside a script (python -c "open('x','w')") aren't seen.
 
-    Fails open: any exception during resolution is treated as "not a match"
-    for that candidate rather than aborting the whole check.
-    """
+_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_WRAPPERS = {"sudo", "nohup", "time", "nice", "command", "exec", "builtin", "caffeinate"}
+_KEYWORD_PREFIXES = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "time"}
+_NO_WRITE_STARTS = {"for", "case", "select", "function", "done", "fi", "esac", "in", "return", "break",
+                    "continue", "export", "local", "declare", "set", "unset", "source", ".", "alias", "trap"}
+_ALL_OPERANDS = {"rm", "rmdir", "unlink", "touch", "mkdir", "truncate", "shred", "tee", "mv", "srm"}
+_FIRST_IS_SPEC = {"chmod", "chown", "chgrp", "chflags", "xattr"}
+_DEST_LAST = {"cp", "ln", "install", "rsync", "scp", "ditto"}
+_GIT_READS = _GIT_READ_SUBCOMMANDS | {
+    "ls-tree", "grep", "fetch", "check-ignore", "show-ref", "for-each-ref", "rev-list", "merge-base",
+    "name-rev", "count-objects", "help", "version", "var", "whatchanged", "range-diff", "cherry",
+    "ls-remote", "verify-commit", "check-attr", "archive",
+}
+_TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/dev/")
+
+
+def _expand_word(tok: str, vars_: dict):
+    """Expand $VAR/${VAR} from assignments seen earlier and ~. None when it
+    can't be known statically ($(…), `…`, an unset variable)."""
+    if "$(" in tok or "`" in tok:
+        return None
+    missing = []
+
+    def sub(m):
+        name = m.group(1) or m.group(2)
+        if name in vars_:
+            return vars_[name]
+        missing.append(name)
+        return ""
+    out = _VAR_RE.sub(sub, tok)
+    if missing or "$" in out:
+        return None
+    return os.path.expanduser(out)
+
+
+def _abs(tok: str, cwd, vars_: dict):
+    p = _expand_word(tok, vars_)
+    if not p or any(c in p for c in "*?[{"):
+        return None  # unknown, or a glob — can't say what it names
+    if not os.path.isabs(p):
+        if not cwd:
+            return None
+        p = os.path.join(cwd, p)
     try:
-        abs_root = os.path.realpath(project_root)
+        return os.path.realpath(p)
     except Exception:
         return None
 
-    for candidate in extract_bash_paths(command):
-        if "askr_state" in candidate or ".claude" in candidate or candidate in _HARMLESS_TARGETS:
-            continue
-        try:
-            abs_candidate = _resolve_bash_path(candidate)
-        except Exception:
-            continue
-        if _is_scratch_path(abs_candidate):
-            continue
-        if abs_candidate and abs_candidate != abs_root and not abs_candidate.startswith(abs_root + os.sep):
-            return candidate
 
+def _operands(args: list, value_flags=()) -> list:
+    out, i = [], 0
+    while i < len(args):
+        t = args[i]
+        if t == "--":
+            out.extend(args[i + 1:])
+            break
+        if t in value_flags:
+            i += 2
+            continue
+        if t.startswith("-") and t != "-":
+            i += 1
+            continue
+        out.append(t)
+        i += 1
+    return out
+
+
+def _flag_value(args: list, names) -> list:
+    vals = []
+    for i, t in enumerate(args):
+        for n in names:
+            if t == n and i + 1 < len(args):
+                vals.append(args[i + 1])
+            elif n.startswith("--") and t.startswith(n + "="):
+                vals.append(t[len(n) + 1:])
+    return vals
+
+
+def _segment_writes(cmd: str, args: list, cwd):
+    """(written path words, writes-into-cwd) for one simple command, args
+    excluding the program. Words are unexpanded."""
+    words, into_cwd = [], False
+    if cmd in _ALL_OPERANDS:
+        words = _operands(args, {"-s", "--size", "-m", "--mode"} if cmd in ("truncate", "mkdir") else ())
+    elif cmd in _FIRST_IS_SPEC:
+        words = _operands(args)[1:]
+    elif cmd in _DEST_LAST:
+        t = _flag_value(args, ("-t", "--target-directory"))
+        ops = _operands(args, {"-e", "--rsh", "--exclude", "--include", "-S", "--suffix", "-m", "-o", "-g"})
+        words = t or ops[-1:] if len(ops) >= 2 or t else []
+    elif cmd == "dd":
+        words = [a[3:] for a in args if a.startswith("of=")]
+    elif cmd in ("sed", "gsed", "perl"):
+        if any(a == "--in-place" or a.startswith("--in-place=") or (a.startswith("-") and not a.startswith("--")
+               and "i" in a[1:]) for a in args):
+            has_script_flag = any(a in ("-e", "-f", "--expression", "--file") for a in args)
+            # BSD/macOS `sed -i '' …` / `sed -i .bak …`: -i takes the backup suffix as its own word.
+            a2 = []
+            k = 0
+            while k < len(args):
+                a2.append(args[k])
+                if args[k] == "-i" and k + 1 < len(args) and re.match(r"^(\.[\w.~-]*)?$", args[k + 1]):
+                    k += 1
+                k += 1
+            ops = _operands(a2, {"-e", "-f", "--expression", "--file", "-I"})
+            words = ops if has_script_flag else ops[1:]
+    elif cmd in ("curl",):
+        words = _flag_value(args, ("-o", "--output"))
+        words += [a[2:] for a in args if a.startswith("-o") and len(a) > 2 and not a.startswith("--")]
+        if any(a in ("-O", "--remote-name", "--remote-name-all") or (a.startswith("-") and not a.startswith("--")
+               and "O" in a[1:]) for a in args):
+            od = _flag_value(args, ("--output-dir",))
+            words += od
+            into_cwd = not od
+    elif cmd == "wget":
+        words = _flag_value(args, ("-O", "--output-document", "-P", "--directory-prefix"))
+        into_cwd = not words and not any(a in ("-O-", "-q-") for a in args)
+    elif cmd == "unzip":
+        if not any(a in ("-l", "-v", "-t", "-Z", "-p", "-z") or (a.startswith("-") and set(a[1:]) & set("lvtpZ"))
+                   for a in args if a.startswith("-")):
+            words = _flag_value(args, ("-d",))
+            into_cwd = not words
+    elif cmd in ("tar", "gtar", "bsdtar"):
+        mode = (args[0] if args and not args[0].startswith("-") else "") + "".join(
+            a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+        long_ = {a for a in args if a.startswith("--")}
+        if "x" in mode or "--extract" in long_ or "--get" in long_:
+            words = _flag_value(args, ("-C", "--directory"))
+            into_cwd = not words
+        elif set(mode) & set("cru") or long_ & {"--create", "--append", "--update"}:
+            words = _flag_value(args, ("-f", "--file"))
+            if not words and args and not args[0].startswith("-") and "f" in args[0]:
+                ops = _operands(args[1:])
+                words = ops[:1]
+    elif cmd == "patch":
+        d = _flag_value(args, ("-d", "--directory"))
+        words, into_cwd = d, not d
+    elif cmd == "git":
+        sub, i, gdir = None, 0, []
+        while i < len(args):
+            t = args[i]
+            if t in _GIT_VALUE_FLAGS:
+                if t == "-C" and i + 1 < len(args):
+                    gdir.append(args[i + 1])
+                i += 2
+                continue
+            if t.startswith("-"):
+                i += 1
+                continue
+            sub = t
+            break
+        rest = args[i + 1:] if sub else []
+        listing = sub in ("branch", "tag", "stash", "worktree", "remote", "config") and (
+            not _operands(rest) or (rest and rest[0] in ("list", "show", "-l", "--list", "-a", "-r", "-v", "-vv",
+                                                         "--get", "--get-all", "--get-regexp", "--show-current")))
+        if sub and sub not in _GIT_READS and not listing:
+            if gdir:
+                words = gdir[-1:]
+            else:
+                into_cwd = True
+    elif cmd == "find":
+        acts = {"-delete", "-exec", "-execdir", "-ok", "-okdir"}
+        if any(a in acts for a in args):
+            j = next((k for k, a in enumerate(args) if a.startswith("-") or a in ("(", "!")), len(args))
+            exec_cmd = ""
+            for k, a in enumerate(args):
+                if a in ("-exec", "-execdir", "-ok", "-okdir") and k + 1 < len(args):
+                    exec_cmd = os.path.basename(args[k + 1])
+            if "-delete" in args or exec_cmd in _ALL_OPERANDS | _FIRST_IS_SPEC | _DEST_LAST | {"sed", "perl"}:
+                words = args[:j] or ["."]
+    return words, into_cwd
+
+
+def bash_write_targets(command: str, cwd=None, _vars=None) -> list:
+    """[(word as written, absolute path)] that `command` writes to."""
+    vars_ = dict(_vars or {"HOME": _HOME_DIR()})
+    out = []
+    for tokens in _shell_segments(command):
+        # Redirections write wherever the command is (cwd as of this segment).
+        for t in _redirect_targets(tokens):
+            a = _abs(t, cwd, vars_)
+            if a:
+                out.append((t, a))
+        redir = _WRITE_REDIRECTS | {">&", "<", "<<", "<<<", "<&", "<>"}
+        toks = [t for k, t in enumerate(tokens)
+                if t not in redir
+                and not (k > 0 and tokens[k - 1] in redir)
+                and not (t.isdigit() and k + 1 < len(tokens) and tokens[k + 1] in redir)]  # the 2 in 2>x
+        # Leading keywords/assignments/wrappers.
+        i = 0
+        assigns = {}
+        while i < len(toks):
+            t = toks[i]
+            m = _ASSIGN_RE.match(t)
+            if m and "/" not in m.group(1):
+                v = _expand_word(m.group(2), {**vars_, **assigns})
+                assigns[m.group(1)] = v if v is not None else "\0unknown"
+                i += 1
+            elif t in _KEYWORD_PREFIXES or t in _WRAPPERS:
+                i += 1
+            elif t == "env":
+                i += 1
+                while i < len(toks) and (toks[i].startswith("-") or _ASSIGN_RE.match(toks[i])):
+                    i += 2 if toks[i] in ("-u", "-C", "-S", "-P") else 1
+            elif t == "timeout":
+                i += 1
+                while i < len(toks) and toks[i].startswith("-"):
+                    i += 1
+                i += 1  # the duration
+            else:
+                break
+        if i >= len(toks):
+            # Bare assignments persist for the rest of the command.
+            vars_.update({k: v for k, v in assigns.items() if not v.startswith("\0")})
+            for k, v in assigns.items():
+                if v.startswith("\0"):
+                    vars_.pop(k, None)
+            continue
+        prog = toks[i]
+        cmd = os.path.basename(prog)
+        args = toks[i + 1:]
+        if cmd in _NO_WRITE_STARTS:
+            continue
+        if cmd in ("cd", "pushd"):
+            ops = _operands(args)
+            if not ops:
+                cwd = vars_.get("HOME")
+            elif ops[0] == "-":
+                cwd = None
+            else:
+                cwd = _abs(ops[0], cwd, vars_)
+            continue
+        if cmd == "popd":
+            cwd = None
+            continue
+        script = _shell_script(toks, i)
+        if script is not None:
+            out.extend(bash_write_targets(script, cwd, vars_))
+            continue
+        words, into_cwd = _segment_writes(cmd, args, cwd)
+        for w in words:
+            a = _abs(w, cwd, vars_)
+            if a:
+                out.append((w, a))
+        if into_cwd and cwd:
+            out.append((cwd, os.path.realpath(cwd)))
+    return out
+
+
+def _HOME_DIR() -> str:
+    return os.path.expanduser("~")
+
+
+def _exempt_target(abs_path: str) -> bool:
+    if "askr_state" in abs_path or "/.claude" in abs_path or abs_path in _HARMLESS_TARGETS:
+        return True
+    if _is_scratch_path(abs_path):
+        return True
+    tmp = os.environ.get("TMPDIR", "")
+    in_temp = (bool(tmp) and abs_path.startswith(os.path.realpath(tmp).rstrip("/") + "/")) or \
+        any(abs_path.startswith(p) or abs_path + "/" == p for p in _TEMP_PREFIXES)
+    # Temp space is free to write — unless it's a git checkout (a repo is a repo wherever it lives).
+    return abs_path.startswith("/dev/") or (in_temp and not _git_root(abs_path))
+
+
+def _git_root(path: str) -> str:
+    d = path
+    while d and d != "/":
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        d = os.path.dirname(d)
+    return ""
+
+
+def _session_started_at(payload: dict) -> float:
+    t = (payload or {}).get("transcript_path") or ""
+    try:
+        st = os.stat(t)
+        return getattr(st, "st_birthtime", st.st_ctime)
+    except Exception:
+        return 0.0
+
+
+def _protected(abs_path: str, payload: dict = None) -> bool:
+    """Is a write here a write into ANOTHER repo? Only git checkouts are
+    guarded — a cross-repo guard protects other projects, not the whole disk
+    (Desktop deliverables, ~/Backups, ~/.config, a brand-new folder are
+    fine). A repo this session created itself (`git init` / clone / a new
+    worktree after the session started) is the session's own work, not
+    another project."""
+    root = _git_root(abs_path)
+    if not root:
+        return False
+    started = _session_started_at(payload)
+    if started:
+        try:
+            st = os.stat(os.path.join(root, ".git"))
+            if getattr(st, "st_birthtime", st.st_ctime) > started:
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def find_cross_repo_bash_path(command: str, project_root: str, cwd: str = None, payload: dict = None):
+    """The first path `command` writes inside another repo (as written in
+    the command), or None. Reads never count. Fails open."""
+    try:
+        abs_root = os.path.realpath(project_root)
+        targets = bash_write_targets(command or "", cwd if cwd is not None else os.getcwd())
+    except Exception:
+        return None
+    for word, a in targets:
+        if _exempt_target(a):
+            continue
+        if a != abs_root and not a.startswith(abs_root + os.sep) and _protected(a, payload):
+            return word if os.path.isabs(os.path.expanduser(word)) else a
     return None
 
 
@@ -550,11 +858,11 @@ def _handle_bash(tool_input: dict, payload: dict = None):
             return
         project_root = os.path.dirname(os.path.normpath(_gsd()))
         command = tool_input.get("command", "")
-        if _is_read_only_bash(command):
-            return
-        offending = find_cross_repo_bash_path(command, project_root)
+        cwd = (payload or {}).get("cwd") or os.getcwd()
+        offending = find_cross_repo_bash_path(command, project_root, cwd, payload)
         if offending:
-            abs_target = _resolve_bash_path(offending)
+            abs_target = _resolve_bash_path(offending if os.path.isabs(os.path.expanduser(offending))
+                                            else os.path.join(cwd, offending))
             if _user_permitted(abs_target, payload or {}):
                 return
             _block_tool(_cross_repo_block_message(offending, project_root, abs_target))
@@ -620,6 +928,7 @@ def main():
             abs_file and abs_root
             and not abs_file.startswith(abs_root + os.sep) and abs_file != abs_root
             and not _is_scratch_path(abs_file)
+            and _protected(abs_file, payload)
             and not _cross_repo_allowed()
             and not _user_permitted(abs_file, payload)
         ):

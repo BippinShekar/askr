@@ -36,6 +36,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from askr.hooks import pre_tool_use
 
+# A sibling git checkout: the guard protects other repos, not the whole disk
+# (2026-12-29), so "outside the project" targets must be inside one.
+_OTHER_REPO = os.path.realpath(tempfile.mkdtemp(prefix="other-repo-"))
+os.makedirs(os.path.join(_OTHER_REPO, ".git"), exist_ok=True)
+OTHER = _OTHER_REPO
+
 
 # ---------------------------------------------------------------------------
 # extract_bash_paths — pure function, no I/O
@@ -108,8 +114,10 @@ class FindCrossRepoBashPathTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_path_outside_root_is_returned(self):
-        result = pre_tool_use.find_cross_repo_bash_path("cat /etc/passwd", self.root)
-        self.assertEqual(result, "/etc/passwd")
+        # Only writes count: a read of the same path is not a cross-repo target.
+        self.assertIsNone(pre_tool_use.find_cross_repo_bash_path("cat /etc/passwd", self.root))
+        result = pre_tool_use.find_cross_repo_bash_path(f"rm {OTHER}/passwd", self.root)
+        self.assertEqual(result, f"{OTHER}/passwd")
 
     def test_in_repo_path_returns_none(self):
         in_repo = os.path.join(self.root, "src", "main.py")
@@ -167,10 +175,10 @@ class HandleBashTests(unittest.TestCase):
         # A write (rm), not a read — pure reads (cat/ls/tail/grep/...) are
         # exempted from the cross-repo check by _is_read_only_bash, below.
         with patch("askr.hooks.pre_tool_use._block_tool") as mock_block:
-            pre_tool_use._handle_bash({"command": "rm /etc/passwd"})
+            pre_tool_use._handle_bash({"command": f"rm {OTHER}/passwd"})
         mock_block.assert_called_once()
         (reason,), _ = mock_block.call_args
-        self.assertIn("/etc/passwd", reason)
+        self.assertIn(f"{OTHER}/passwd", reason)
         self.assertIn(self.project_dir, reason)
 
     def test_host_can_turn_the_check_off(self):
@@ -198,14 +206,14 @@ class HandleBashTests(unittest.TestCase):
         # Exercise the real _block_tool (not mocked) to confirm the Bash path
         # genuinely calls sys.exit(2) rather than merely constructing a message.
         with self.assertRaises(SystemExit) as cm:
-            pre_tool_use._handle_bash({"command": "rm /etc/passwd"})
+            pre_tool_use._handle_bash({"command": f"rm {OTHER}/passwd"})
         self.assertEqual(cm.exception.code, 2)
 
     def test_read_disguised_as_write_via_redirect_still_blocks(self):
         # `cat` is read-only, but `>` redirects its output to a write target —
         # the redirect token must still force the write path.
         with patch("askr.hooks.pre_tool_use._block_tool") as mock_block:
-            pre_tool_use._handle_bash({"command": "cat /tmp/x > /etc/passwd"})
+            pre_tool_use._handle_bash({"command": f"cat /tmp/x > {OTHER}/passwd"})
         mock_block.assert_called_once()
 
     def test_stderr_merge_redirect_does_not_force_write_classification(self):
@@ -228,7 +236,7 @@ class HandleBashTests(unittest.TestCase):
 
     def test_sed_in_place_outside_root_blocks(self):
         with patch("askr.hooks.pre_tool_use._block_tool") as mock_block:
-            pre_tool_use._handle_bash({"command": "sed -i s/a/b/ /etc/hosts"})
+            pre_tool_use._handle_bash({"command": f"sed -i s/a/b/ {OTHER}/hosts"})
         mock_block.assert_called_once()
 
     def test_git_log_outside_root_does_not_block(self):
@@ -238,7 +246,7 @@ class HandleBashTests(unittest.TestCase):
 
     def test_git_commit_outside_root_blocks(self):
         with patch("askr.hooks.pre_tool_use._block_tool") as mock_block:
-            pre_tool_use._handle_bash({"command": "git -C /etc commit -am x"})
+            pre_tool_use._handle_bash({"command": f"git -C {OTHER} commit -am x"})
         mock_block.assert_called_once()
 
     def test_missing_askr_state_dir_is_noop(self):
@@ -429,7 +437,7 @@ class MainBashEndToEndTests(unittest.TestCase):
 
     def test_bash_with_outside_root_write_blocks_and_exits_2(self):
         # rm, not cat — pure reads are exempt from the cross-repo check now.
-        self._feed({"tool_name": "Bash", "tool_input": {"command": "rm /etc/passwd"}})
+        self._feed({"tool_name": "Bash", "tool_input": {"command": f"rm {OTHER}/passwd"}})
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             with self.assertRaises(SystemExit) as cm:
@@ -437,7 +445,7 @@ class MainBashEndToEndTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
         out = json.loads(buf.getvalue())
         self.assertEqual(out["decision"], "block")
-        self.assertIn("/etc/passwd", out["reason"])
+        self.assertIn(f"{OTHER}/passwd", out["reason"])
 
     def test_bash_with_outside_root_read_does_not_exit_2(self):
         self._feed({"tool_name": "Bash", "tool_input": {"command": "cat /etc/passwd"}})
@@ -738,7 +746,7 @@ class WriteEditGuardPipelineTests(unittest.TestCase):
     # -- cross-repo boundary for Write/Edit -------------------------------
 
     def test_write_outside_project_root_blocks(self):
-        outside_path = "/etc/passwd"
+        outside_path = f"{OTHER}/passwd"
         buf = io.StringIO()
         self._feed({"tool_name": "Write", "tool_input": {"file_path": outside_path, "content": "x"}})
         with contextlib.redirect_stdout(buf):
