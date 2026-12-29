@@ -1,25 +1,41 @@
 {
-  "task": "Fixed CPU overhead from voice listener's live preview and Whisper retries (48/48 wake-word accuracy maintained); verified YouTube search and playback works end-to-end; confirmed voice agent handles complex multi-step requests without code changes.",
-  "discussion_summary": "Session 1 identified and fixed the real CPU spike: live preview transcription running constantly (~1 core) and Whisper's temperature fallback retries (~4.6 cores on continuous audio). The fix disables live preview outside active conversations/dictation and removes retry logic, capping Whisper to 2 threads. This session verified the fix didn't regress wake-word accuracy (48/48) and confirmed the existing voice agent already handles the user's YouTube request ('open youtube and play the album frank ocean but it's house mix') without modification\u2014three real runs each opened the correct video in ~4.4 seconds via web search. No code changes were needed for part 2.",
+  "task": "Askr's voice listener now idles without eating CPU, Juno's OAuth calls work on 5.x models, background tasks are routed to Haiku, Sonnet, or Opus by difficulty, decision and rejection logs are deduplicated, and the cross-repo Bash guard blocks only real writes into other git repos.",
+  "discussion_summary": "Askr is a Claude Code companion made of hooks, a Cursor/VS Code extension, the Juno voice assistant and behavioural prefs. The 5.x model 429s were caused by OAuth calls missing Claude Code's identity system block, which is now prepended by _prepare_body in clients/claude.py. Voice and background calls use Haiku 5.5, web search uses Sonnet 5.6, and delegated voice tasks pick a tier (light/standard/heavy) that maps to a model and effort. The cross-repo guard was rewritten to detect actual write targets (redirects, rm/mv/cp, sed -i, curl -o, archive extraction, git writes) and to block only writes into other git checkouts that predate the session; reads and writes outside any repo pass. Known accepted gap: writes made from inside a script (python -c, Node) are not detected.",
   "accomplishments": [
     {
-      "what": "Disabled live preview transcription outside active voice conversations, push-to-talk, and dictation",
+      "what": "Voice listener CPU reduced: live preview gated to active conversation, push-to-talk and dictation; Whisper temperature retries removed; Whisper capped at 2 threads (a5ff9fc). Wake-word accuracy held at 48/48.",
       "done": true
     },
     {
-      "what": "Removed Whisper temperature fallback retries and capped Whisper to 2 CPU threads",
+      "what": "Verified YouTube search-and-play works through the existing voice agent (web_search + open_url) with no code change",
       "done": true
     },
     {
-      "what": "Verified wake-word accuracy at 48/48 (maintained from 47/48 before CPU fix)",
+      "what": "Cross-repo Bash guard rewritten to block only real writes into other git repos the session didn't create (eb2007e). Replay of ~29k real commands: 864 blocks down to 53, all genuine cross-repo writes. 920 tests pass.",
       "done": true
     },
     {
-      "what": "Tested voice agent's YouTube search and playback end-to-end; confirmed it works without modification",
+      "what": "Decision and rejection dedup compares normalised text and checks at write time in checkpoint, stop and post-tool-use hooks (db11e6e)",
       "done": true
     },
     {
-      "what": "Committed CPU fix as a5ff9fc with detailed explanation of changes",
+      "what": "askr dedup CLI command added and run on askr's own decisions.jsonl, 1191 to 793 rows (1529740)",
+      "done": true
+    },
+    {
+      "what": "5.x 429s fixed by adding Claude Code identity block to OAuth calls; budgets raised (checkpoint 16000 tokens); prices and model windows updated; voice and background calls moved to Haiku 5.5, web search to Sonnet 5.6 (0e1153e)",
+      "done": true
+    },
+    {
+      "what": "Background claude -p tasks choose model and effort by difficulty: light Haiku 5.5/low, standard Sonnet 5.6/medium, heavy Opus 5.6/high; task folders made unique for same-second tasks (d816d98)",
+      "done": true
+    },
+    {
+      "what": "askr ide install|reload reloads every Cursor window at once (9db019a)",
+      "done": true
+    },
+    {
+      "what": "Voice dictation types into the app in front or a named app (b0fd183)",
       "done": true
     }
   ],
@@ -27,68 +43,192 @@
   "next_actions": [
     {
       "order": 1,
-      "action": "Measure actual CPU usage with a video or music playing in the background to confirm the fix reduced load from 2\u20135 cores to near-idle",
-      "why": "Benchmarks were synthetic; real-world verification with continuous background audio will confirm the fix is effective in daily use"
+      "action": "Verify the uncommitted askr_state/decisions.jsonl diff before committing: it removes the 2026-07-30 14:22 decision line about not routing production LLM calls through the OAuth bypass, and it adds the 2026-12-29 decisions. Confirm the removal is intended.",
+      "why": "The diff deletes an audit-trail decision, which the project rules forbid; the state record reports no uncommitted files, so the two disagree and need reconciling."
     },
     {
       "order": 2,
-      "action": "Run `askr ide install` once manually, then reload each Cursor window to apply the extension update uniformly",
-      "why": "First install requires manual per-window reload; subsequent installs will broadcast and reload automatically"
+      "action": "Run `askr ide install` once manually, then reload each Cursor window to apply the extension update.",
+      "why": "The extension update only takes effect after install and per-window reload."
     },
     {
       "order": 3,
-      "action": "Re-add the UX rule to grid's CLAUDE.md once the extension is reinstalled: 'When designing UX solutions, examine real UI components and screenshots before proposing concepts; do not invent UI details from code skimming' with --scope project --project ~/Desktop/grid",
-      "why": "User kept this rule and needs it restored after the extension reinstall"
+      "action": "Measure voice listener CPU with a video or music playing in the background to confirm load fell from 2-5 cores to near-idle.",
+      "why": "The CPU fix (a5ff9fc) is committed but its effect has not been measured under real background audio."
     },
     {
       "order": 4,
-      "action": "Optional: add spoken confirmation to voice agent when opening YouTube (e.g., 'Playing Frank Ocean but it's House Music') if the user wants feedback",
-      "why": "Current agent opens silently; confirmation would improve UX but is not required"
+      "action": "Optional: add a spoken confirmation to the voice agent when it opens YouTube (e.g. 'Playing Frank Ocean but it's House Music') if the user wants feedback.",
+      "why": "Requested as optional; depends on the user's preference."
     }
   ],
   "decisions": [
     {
-      "decision": "Live preview transcription runs only during active voice conversations, push-to-talk, or dictation mode",
-      "reason": "Constant live preview consumed ~1 core even during silence; gating it to active interaction eliminates idle CPU overhead while preserving real-time feedback when needed"
+      "decision": "[SUPERSEDED] Exempt read-only Bash commands (cat, ls, tail, grep) from cross-repo block guard while maintaining write/edit security",
+      "reason": "Replaced by the write-target guard in eb2007e, which detects actual writes rather than whitelisting read commands"
     },
     {
-      "decision": "Whisper temperature fallback retries are disabled; Whisper is capped at 2 CPU threads",
-      "reason": "Retries on music/noise spiked to 4.6 cores; disabling them and capping threads reduces sustained CPU load from ~1 core to ~0.2 cores per spoken command, acceptable for a voice assistant"
+      "decision": "Cross-repo Bash guard blocks only real write targets (redirects, file-mutating commands, sed -i, curl -o, archive extraction, git writes) that land inside a git repo whose .git predates the session; reads, unknown programs and writes outside any repo pass",
+      "reason": "Previous logic treated any unrecognised command as a write and counted every path in it, producing 864 false blocks in about 29k real commands"
     },
     {
-      "decision": "Voice agent uses existing web_search + open_url tools for YouTube requests; no dedicated play_youtube tool is needed",
-      "reason": "Real testing showed the agent already handles 'open youtube and play [query]' correctly in ~4.4 seconds; adding a dedicated tool would duplicate functionality"
+      "decision": "Writes made from inside a script (python -c, Node) are not detected by the cross-repo guard",
+      "reason": "Blocking all script runs made the guard unusable; accepted gap"
+    },
+    {
+      "decision": "Every askr OAuth call prepends Claude Code's identity line as a separate first system block; temperature, top_p and top_k are omitted for 5.x models",
+      "reason": "Without the identity block the OAuth token returns 429 for models other than Haiku 4.5; 5.x models reject sampling params with 400"
+    },
+    {
+      "decision": "Voice and background calls use claude-haiku-5-5; web search uses claude-sonnet-5-6",
+      "reason": "Haiku 5.5 is the cheapest 5.x model for voice turns; Sonnet 5.6 supports the web_search tool"
+    },
+    {
+      "decision": "Background claude -p tasks are routed by difficulty tier: light = Haiku 5.5/low, standard = Sonnet 5.6/medium, heavy = Opus 5.6/high; the voice delegate_task tool requires a difficulty field",
+      "reason": "Matches the user's direction that simple tasks go to cheaper models and heavy orchestration goes through claude -p at higher effort"
+    },
+    {
+      "decision": "Decision and rejection duplicate detection compares normalised text (case-insensitive, whitespace-collapsed, markdown stripped) rather than raw JSON, and runs at write time as well as at checkpoint",
+      "reason": "Raw JSON matching failed on escaped characters, dashes, quotes and non-ASCII, letting duplicates accumulate"
+    },
+    {
+      "decision": "askr dedup is an explicit user-run CLI command, not a background process",
+      "reason": "Deduplication is a maintenance action; the user should run it deliberately and see what was removed"
+    },
+    {
+      "decision": "Live preview transcription runs only during active voice conversations, push-to-talk or dictation; Whisper temperature retries are disabled and Whisper is capped at 2 CPU threads",
+      "reason": "Constant live preview consumed about 1 core at idle; retries on music spiked to 4.6 cores"
     }
   ],
-  "user_rejected_decisions": [],
-  "failed_approaches": [],
+  "user_rejected_decisions": [
+    {
+      "what_was_proposed": "Cross-repo Bash guard that treats any command it does not recognise as a write and blocks every path in it, including reads of other folders",
+      "user_signal": "the cross repor guard is too stringent and too literal to be useful for anything",
+      "domain": "askr/hooks/pre_tool_use.py",
+      "confidence": 0.9
+    }
+  ],
+  "failed_approaches": [
+    {
+      "approach": "Sending OAuth calls for 5.x models without the Claude Code identity block, or with it merged into one system string",
+      "reason": "Returned 429 rate_limit_error; only a separate first system block with the exact identity line works (Haiku 4.5 was unaffected)"
+    },
+    {
+      "approach": "Sending temperature with 5.x models",
+      "reason": "Returned 400; 5.x models reject sampling parameters"
+    },
+    {
+      "approach": "Checkpoint max_tokens of 4000 for handover generation",
+      "reason": "Output truncated at 4000 tokens and fell back to the mechanical summary; raised to 16000"
+    },
+    {
+      "approach": "Guard treating every unrecognised Bash command as a write and every path in it as a write target",
+      "reason": "864 false blocks in about 29k real commands, including plain reads, interpreter runs and sed scripts"
+    },
+    {
+      "approach": "Exempting temp directories from the guard without a git-repo check",
+      "reason": "Broke permission tests, since test repos live under /var/folders; now a git repo in temp still counts"
+    },
+    {
+      "approach": "Running system python3 (3.9) for tests",
+      "reason": "Failed on tuple[str,str] | None syntax; use the project venv"
+    },
+    {
+      "approach": "Task folders named by timestamp to the second",
+      "reason": "Two tasks started in the same second overwrote each other; folders now get a numeric suffix"
+    }
+  ],
   "files_in_play": [
     "askr/voice/loop.py",
     "askr/voice/stt.py",
-    "askr/voice/agent.py"
+    "askr/voice/agent.py",
+    "askr/voice/talker.py",
+    "askr/voice/tasks.py",
+    "askr/voice/addressee.py",
+    "askr/hooks/pre_tool_use.py",
+    "askr/hooks/stop.py",
+    "askr/hooks/post_tool_use.py",
+    "askr/session/checkpoint.py",
+    "askr/session/cost.py",
+    "askr/session/model_windows.py",
+    "askr/session/usage_api.py",
+    "askr/state/dedup.py",
+    "askr/cli/askr.py",
+    "askr/clients/claude.py",
+    "askr/utils/logger.py",
+    "askr/utils/config.py",
+    "tests/test_pre_tool_use_guard.py",
+    "tests/test_cross_repo_writes_only.py",
+    "tests/test_state_dedup.py",
+    "tests/test_cli_dedup.py",
+    "tests/test_claude_transport.py",
+    "tests/test_voice_tasks.py",
+    "tests/test_voice_loop.py",
+    "tests/test_voice_talker.py",
+    "askr_state/decisions.jsonl"
   ],
   "relational_files": [
     {
-      "file": "askr/voice/agent.py",
-      "relationship": "imports",
-      "why": "VoiceAgent uses Whisper via stt.py and loop.py for live preview gating"
+      "file": "askr/clients/claude.py",
+      "relationship": "configures",
+      "why": "Holds the identity block, 5.x model constants, per-mode effort and token budgets, and _prepare_body"
     },
     {
-      "file": "askr/clients/claude.py",
+      "file": "askr/voice/tasks.py",
       "relationship": "imported_by",
-      "why": "VoiceAgent sends requests to Claude via this client; web_search tool is server-side"
+      "why": "TIERS map and tier_of are used by the voice loop to choose model and effort"
+    },
+    {
+      "file": "askr/voice/loop.py",
+      "relationship": "imports",
+      "why": "_tool_delegate calls tasks.tier_of and tasks.start with the tier"
+    },
+    {
+      "file": "askr/hooks/pre_tool_use.py",
+      "relationship": "tested_by",
+      "why": "Guard rewrite is covered by tests/test_cross_repo_writes_only.py and tests/test_pre_tool_use_guard.py"
+    },
+    {
+      "file": "askr/state/dedup.py",
+      "relationship": "imported_by",
+      "why": "existing_keys and compact are used by checkpoint, stop, post_tool_use and the askr dedup CLI"
+    },
+    {
+      "file": "askr/session/checkpoint.py",
+      "relationship": "imports",
+      "why": "Write-time dedup of decisions and rejections from handovers"
     }
   ],
   "uncommitted_files": [],
-  "blockers": [],
-  "completed_goals": [
-    "Test 'askr' wake-word detection end-to-end and verify Terminal captures transcri",
-    "Debug missed wake-word detections and tune Whisper/calibration parameters"
+  "blockers": [
+    "askr_state/decisions.jsonl working-tree diff removes the 2026-07-30 14:22 leaps decision line, while git status reports no uncommitted files; reconcile before any commit"
   ],
-  "behavioral_preferences": [],
+  "completed_goals": [],
+  "behavioral_preferences": [
+    {
+      "rule": "Regression-test every change from all angles and state plainly what was tested and what was not",
+      "confidence": 0.9,
+      "scope": "global"
+    },
+    {
+      "rule": "Do not use git worktrees unless explicitly asked",
+      "confidence": 0.9,
+      "scope": "global"
+    },
+    {
+      "rule": "Never send the user's email or personal details to external services",
+      "confidence": 0.9,
+      "scope": "global"
+    },
+    {
+      "rule": "Simple direct tasks go through direct API calls; heavy orchestration and execution tasks go through claude -p when invoking a Claude session in a code environment",
+      "confidence": 0.9,
+      "scope": "project"
+    }
+  ],
   "session_metadata": {
     "trigger_type": "idle",
-    "timestamp": "2026-12-29T16:30:00.000000+00:00",
+    "timestamp": "2026-12-29T16:42:57.748640+00:00",
     "developer": "bippin"
   }
 }
