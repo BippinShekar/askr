@@ -20,6 +20,21 @@ import time
 from dataclasses import dataclass
 
 TASKS_DIR = os.path.expanduser("~/.config/askr/voice_tasks")
+
+# Model per task difficulty, picked by the voice agent (delegate_task's
+# "difficulty"). Claude Code's own default would otherwise run every errand,
+# even a one-line lookup in another repo, on the biggest model.
+TIERS = {
+    "light":    ("claude-haiku-5-5",  "low"),     # look something up in a repo, small edit, rename, run a command
+    "standard": ("claude-sonnet-5-6", "medium"),  # a normal bug fix or feature in one area
+    "heavy":    ("claude-opus-5-6",   "high"),    # multi-file refactor, new app, design, hard debugging
+}
+DEFAULT_TIER = "standard"
+
+
+def tier_of(difficulty: str) -> str:
+    d = (difficulty or "").strip().lower()
+    return d if d in TIERS else DEFAULT_TIER
 TIMEOUT_SECS = 30 * 60
 _SYSTEM = ("You are running a background errand the user asked for by voice, away from their main "
            "coding session. Do it end to end without asking questions — make reasonable choices. "
@@ -41,22 +56,33 @@ class Tasks:
         self._lock = threading.Lock()
         self.running: list = []
 
-    def start(self, task: str, cwd: str = "") -> str:
+    def start(self, task: str, cwd: str = "", difficulty: str = DEFAULT_TIER) -> str:
         """Run `task` in the background. `cwd` is the project to run it in (its
         code, CLAUDE.md and hooks apply); without one it runs in its own empty
         folder. Prompt and output are always kept in the task's log folder."""
-        folder = os.path.join(TASKS_DIR, time.strftime("%Y%m%d-%H%M%S"))
-        os.makedirs(folder, exist_ok=True)
+        # Unique even when two errands start in the same second — a shared
+        # folder meant the second overwrote the first's prompt and result.
+        base = os.path.join(TASKS_DIR, time.strftime("%Y%m%d-%H%M%S"))
+        folder, n = base, 1
+        while True:
+            try:
+                os.makedirs(folder)
+                break
+            except FileExistsError:
+                n += 1
+                folder = f"{base}-{n}"
         with open(os.path.join(folder, "task.txt"), "w") as f:
-            f.write(task + (f"\n\n(cwd: {cwd})" if cwd else ""))
+            f.write(task + (f"\n\n(cwd: {cwd})" if cwd else "")
+                    + f"\n(difficulty: {tier_of(difficulty)}, model: {TIERS[tier_of(difficulty)][0]})")
         with self._lock:
             self.running.append(task)
-        threading.Thread(target=self._run, args=(task, folder, cwd or folder), daemon=True).start()
+        threading.Thread(target=self._run, args=(task, folder, cwd or folder, tier_of(difficulty)),
+                         daemon=True).start()
         return folder
 
-    def _run(self, task: str, folder: str, cwd: str):
+    def _run(self, task: str, folder: str, cwd: str, tier: str = DEFAULT_TIER):
         try:
-            ok, result = self._runner(task, folder, cwd)
+            ok, result = self._runner(task, folder, cwd, tier)
         except Exception as e:
             ok, result = False, f"It failed: {e}"
         with open(os.path.join(folder, "result.txt"), "w") as f:
@@ -107,9 +133,11 @@ def create_project(name: str) -> str:
     return path
 
 
-def _run_claude(task: str, folder: str, cwd: str = "") -> tuple:
+def _run_claude(task: str, folder: str, cwd: str = "", tier: str = DEFAULT_TIER) -> tuple:
+    model, effort = TIERS[tier_of(tier)]
     proc = subprocess.run(
         ["claude", "-p", "--permission-mode", "auto", "--output-format", "json",
+         "--model", model, "--effort", effort,
          "--append-system-prompt", _SYSTEM, task],
         cwd=cwd or folder, env=claude_env(), capture_output=True, text=True, timeout=TIMEOUT_SECS,
         stdin=subprocess.DEVNULL)

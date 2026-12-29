@@ -222,7 +222,7 @@ def test_errands_run_hidden_not_in_the_session(tmp_path):
     loop, talker, speaker, _ = _loop(tmp_path, "askr open a random youtube video",
                                      Reply("On it.", "Open a random YouTube video.", kind="task"))
     ran = []
-    loop.tasks = tasks_mod.Tasks(runner=lambda task, folder, cwd="": (ran.append(task), (True, "Opened a pasta video."))[1])
+    loop.tasks = tasks_mod.Tasks(runner=lambda task, folder, cwd="", tier="standard": (ran.append(task), (True, "Opened a pasta video."))[1])
     with patch.object(loop, "deliver") as deliver, patch.object(tasks_mod, "TASKS_DIR", str(tmp_path / "t")):
         loop.handle_utterance(b"audio")
         loop.tasks.finished.get(timeout=5)
@@ -309,3 +309,16 @@ def test_plain_send_never_interrupts(tmp_path):
     with patch.object(terminal, "type_keys") as keys, patch.object(loop, "deliver", return_value="typed"):
         loop._tool_handlers()["send_to_session"]({"instruction": "also run lint"})
     keys.assert_not_called()
+
+
+def test_delegate_tool_passes_difficulty_through(tmp_path):
+    from askr.voice import tasks as tasks_mod
+    loop, *_ = _loop(tmp_path, "", Reply("x"))
+    got = []
+    loop.tasks = tasks_mod.Tasks(runner=lambda task, folder, cwd, tier: (got.append(tier), (True, "ok"))[1])
+    with patch.object(tasks_mod, "TASKS_DIR", str(tmp_path / "t")):
+        loop._tool_delegate({"task": "rename a var", "difficulty": "light"})
+        loop.tasks.finished.get(timeout=5)
+        loop._tool_delegate({"task": "something"})            # agent left it out
+        loop.tasks.finished.get(timeout=5)
+    assert got == ["light", "standard"]

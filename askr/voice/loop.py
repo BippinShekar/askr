@@ -410,8 +410,10 @@ class VoiceLoop:
             cwd = tasks.create_project(project)
         if project and not cwd:
             return f"error: couldn't find a project folder called {project!r}"
-        self.display.line("task", f"  ⇢ background{f' in {cwd}' if cwd else ''}: {task}")
-        self.tasks.start(task, cwd)
+        tier = tasks.tier_of(str(inp.get("difficulty") or ""))
+        self.display.line("task", f"  ⇢ background ({tier}, {tasks.TIERS[tier][0]})"
+                                  f"{f' in {cwd}' if cwd else ''}: {task}")
+        self.tasks.start(task, cwd, tier)
         return ("started in the background" + (f" inside {os.path.basename(cwd)}" if cwd else "")
                 + "; its result will be spoken when it finishes")
 

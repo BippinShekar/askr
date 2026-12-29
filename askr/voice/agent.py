@@ -84,8 +84,13 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "task": {"type": "string"},
          "project": {"type": "string", "description": "Project folder to run in, e.g. 'leaps' (~/Desktop/leaps)."},
-         "create": {"type": "boolean", "description": "Create ~/Desktop/<project> if it doesn't exist (new code)."}},
-         "required": ["task"]}},
+         "create": {"type": "boolean", "description": "Create ~/Desktop/<project> if it doesn't exist (new code)."},
+         "difficulty": {"type": "string", "enum": ["light", "standard", "heavy"],
+                        "description": "Picks the model. light: look something up in the code, a small edit, run a "
+                                       "command or tests. standard: an ordinary bug fix or feature in one area. heavy: "
+                                       "multi-file refactors, building something new, architecture or design, a bug "
+                                       "nobody has pinned down. When unsure, standard."}},
+         "required": ["task", "difficulty"]}},
     {"name": "mac_app",
      "description": "Open or quit an app by name, or list the apps that are running.",
      "input_schema": {"type": "object", "properties": {
