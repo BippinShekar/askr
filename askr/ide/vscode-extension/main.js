@@ -3,6 +3,7 @@ const fs     = require('fs');
 const path   = require('path');
 const os     = require('os');
 const cp     = require('child_process');
+const { extractPendingInput } = require('./pending_input');
 
 const STATS_DIR         = path.join(os.homedir(), '.config', 'askr', 'stats');
 const NOTIFICATION_PATH = path.join(os.homedir(), '.config', 'askr', 'notification.json');
@@ -238,53 +239,15 @@ async function readTerminalBuffer(term) {
   }
 }
 
-const DECOR_CHARS = /[─-╿]/g; // box-drawing block used to frame the input line
-
-function extractPendingInput(buffer) {
-  if (!buffer) return null;
-  const lines = buffer.split(/\r?\n/).map(l => l.replace(DECOR_CHARS, '').trim());
-  let end = lines.length - 1;
-  while (end >= 0 && lines[end] === '') end--;
-  if (end < 0) return null;
-  let start = end;
-  while (start >= 0 && lines[start] !== '' && !lines[start].startsWith('>')) start--;
-  if (start < 0 || !lines[start].startsWith('>')) return null; // no confident prompt marker — don't guess
-  const pending = lines.slice(start, end + 1)
-    .map((l, i) => (i === 0 ? l.replace(/^>\s*/, '') : l))
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return pending || null;
-}
-
-// Companion-launch readiness probe (2026-08-18): sendText() is fire-and-
-// forget, so the launch prompt used to be sent after a blind 4s setTimeout
-// regardless of whether the `claude` CLI had actually finished booting.
-// Confirmed live: under load (several companions spawning within the same
-// few minutes) cold start routinely exceeds 4s, so the prompt+\r landed on
-// a terminal that wasn't listening yet and was silently dropped — an idle
-// companion terminal sitting on the banner with nothing typed into it, no
-// error anywhere. Reuses readTerminalBuffer to poll for the empty ready
-// prompt ('>' with nothing after it) before sending. Still sends
-// unconditionally once the bounded wait is exhausted, so this degrades to
-// the old blind-send behavior in the worst case rather than ever hanging.
-function isPromptReady(buffer) {
-  if (!buffer) return false;
-  const lines = buffer.split(/\r?\n/).map(l => l.replace(DECOR_CHARS, '').trim());
-  let end = lines.length - 1;
-  while (end >= 0 && lines[end] === '') end--;
-  return end >= 0 && lines[end] === '>';
-}
-
-async function waitForClaudeReady(terminal, checkDelaysMs = [6000, 5000]) {
-  for (const delay of checkDelaysMs) {
-    await new Promise(r => setTimeout(r, delay));
-    if (isPromptReady(await readTerminalBuffer(terminal))) return;
-  }
-}
-
-async function captureUnsentInput() {
-  const term = vscode.window.activeTerminal;
+// The companioned session's own terminal, found by its claude process's
+// ancestor pids (lifecycle._open_companion_session sends them). Found
+// 2026-12-29: this used to read vscode.window.activeTerminal — whichever
+// terminal the user happened to be in — so another session's half-typed
+// text could be carried into the new one. No match: carry nothing.
+async function captureUnsentInput(n) {
+  const pids = (n && n.ancestor_pids) || [];
+  if (!pids.length) return null;
+  const term = await findTerminalByAncestorPids(pids);
   if (!term) return null;
   const buffer = await readTerminalBuffer(term);
   return extractPendingInput(buffer);
@@ -358,7 +321,7 @@ function launchClaude(terminal, { tools = [], prompt = '', summary = '' } = {}) 
 }
 
 async function openContextCompanion(n) {
-  const capturedInput = await captureUnsentInput();
+  const capturedInput = await captureUnsentInput(n);
 
   const goal = n.goal ? ` Picking up: ${n.goal}` : '';
   // last_summary (lifecycle._open_companion_session, 2026-08-10): a TL;DR of

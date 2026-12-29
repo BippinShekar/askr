@@ -1745,6 +1745,16 @@ def _open_companion_session(project_path: str, session_id: str = None):
         # Voice gets its own short line, not the full popup text read verbatim —
         # matches pre_compact.py's emergency case, which already does this.
         voice_message = "Context at 70 percent. Opening a companion now with full memory. Your current session keeps running."
+        # Which terminal holds the session being companioned, so the extension
+        # carries over what's typed in THAT one, not whichever is focused.
+        ancestor_pids = []
+        try:
+            from askr.voice.terminal import session_pid as _session_pid
+            pid = _session_pid(session_id) if session_id else None
+            if pid:
+                ancestor_pids = [pid] + _get_ancestor_pids(pid)
+        except Exception:
+            pass
         os.makedirs(os.path.dirname(_NOTIFICATION_PATH), exist_ok=True)
         with open(_NOTIFICATION_PATH, "w") as f:
             json.dump({
@@ -1755,6 +1765,8 @@ def _open_companion_session(project_path: str, session_id: str = None):
                 "project_path": project_path,
                 "allowed_tools": allowed_tools,
                 "prompt": daemon_prompt,
+                "session_id": session_id or "",
+                "ancestor_pids": ancestor_pids,
                 "shown": False,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }, f)

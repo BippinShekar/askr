@@ -192,6 +192,18 @@ def _live_stats(project_path: str) -> dict:
     return {}
 
 
+def _own_terminal_pids() -> list:
+    """This session's claude pid and its ancestors: the extension finds this
+    session's terminal by them to carry over what was typed there."""
+    try:
+        from askr.voice.terminal import _own_claude_pid
+        from askr.session.lifecycle import _get_ancestor_pids
+        pid = _own_claude_pid()
+        return [pid] + _get_ancestor_pids(pid) if pid else []
+    except Exception:
+        return []
+
+
 def _write_relaunch_notification_if_pending(checkpoint_result: dict) -> bool:
     """
     If the daemon flagged a pending checkpoint, write the re-launch notification
@@ -363,6 +375,7 @@ def _write_relaunch_notification_if_pending(checkpoint_result: dict) -> bool:
                 "direction": direction.get("direction", ""),
                 "direction_confidence": confidence,
                 "direction_signal": direction["signal_source"],
+                "ancestor_pids": _own_terminal_pids(),
                 "shown": False,
                 "timestamp": now,
             }
