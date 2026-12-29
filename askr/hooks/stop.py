@@ -488,9 +488,14 @@ def _extract_and_save_decisions(transcript_path: str, state_dir: str):
         developer = load_developer()
         decisions_path = os.path.join(state_dir, "decisions.jsonl")
         ts = __import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M")
+        from askr.state.dedup import existing_keys, norm
         with file_lock(decisions_path):
+            seen = existing_keys(decisions_path, "decision")
             with open(decisions_path, "a") as f:
                 for d in decisions:
+                    if norm(d) in seen:
+                        continue
+                    seen.add(norm(d))
                     f.write(json.dumps({
                         "at": ts, "dev": developer,
                         "decision": d, "reason": "",

@@ -546,10 +546,8 @@ def _write_decisions_from_handover(handover, state_dir: str, developer: str):
         from askr.state.writer import file_lock
 
         with file_lock(path):
-            existing_text = ""
-            if os.path.exists(path):
-                with open(path) as f:
-                    existing_text = f.read().lower()
+            from askr.state.dedup import existing_keys, norm
+            seen = existing_keys(path, "decision")
 
             ts = datetime.now().strftime("%Y-%m-%d %H:%M")
             _guard_signals = (
@@ -564,8 +562,9 @@ def _write_decisions_from_handover(handover, state_dir: str, developer: str):
                 reason = d.get("reason", "").strip()
                 if not text or len(text) < 10:
                     continue
-                if text.lower() in existing_text:
+                if norm(text) in seen:
                     continue
+                seen.add(norm(text))
                 # Skip decisions that are guard-rationalized operational events
                 text_lower = text.lower()
                 if any(sig in text_lower for sig in _guard_signals):
@@ -607,10 +606,8 @@ def _write_rejections_from_handover(handover, state_dir: str, developer: str):
         from askr.state.writer import file_lock
 
         with file_lock(path):
-            existing_text = ""
-            if os.path.exists(path):
-                with open(path) as f:
-                    existing_text = f.read().lower()
+            from askr.state.dedup import existing_keys, norm
+            seen = existing_keys(path, "what_was_proposed")
 
             ts = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -627,8 +624,9 @@ def _write_rejections_from_handover(handover, state_dir: str, developer: str):
                     continue
                 if confidence < 0.7:
                     continue
-                if proposed.lower() in existing_text:
+                if norm(proposed) in seen:
                     continue
+                seen.add(norm(proposed))
                 new_entries.append(json.dumps({
                     "at": ts, "dev": developer,
                     "what_was_proposed": proposed,

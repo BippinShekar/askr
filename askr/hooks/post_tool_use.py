@@ -466,11 +466,8 @@ def _detect_and_save_rejection(transcript_path: str, state_dir: str, file_path: 
         rejections_path = os.path.join(state_dir, "rejected_decisions.jsonl")
         from askr.state.writer import file_lock
         with file_lock(rejections_path):
-            existing_text = ""
-            if os.path.exists(rejections_path):
-                with open(rejections_path) as f:
-                    existing_text = f.read().lower()
-            if matched.lower() in existing_text:
+            from askr.state.dedup import existing_keys, norm
+            if norm(matched) in existing_keys(rejections_path, "user_signal"):
                 return  # already recorded — avoid duplicate writes across multiple tool calls in the same turn
 
             entry = {
