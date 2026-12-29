@@ -1,44 +1,43 @@
 # Handover: bippin
 
-Last updated: 2026-12-18 19:28
+Last updated: 2026-12-29 17:47
 
 *Source of truth: `handover_bippin.json`*
 
 
 ## Task
-Fixed launch script delivery for new Claude sessions to use self-deleting scripts instead of terminal typing, preventing command-line overflow and race conditions; added cleanup for stale notification claim files; all 825 tests passing.
+Fixed CPU overhead from voice listener's live preview and Whisper retries (48/48 wake-word accuracy maintained); verified YouTube search and playback works end-to-end; confirmed voice agent handles complex multi-step requests without code changes.
 
 ## Discussion
-The askr project launches new Claude sessions by typing commands into terminals. With expanded MCP tool names, the typed command exceeded macOS terminal input limits (~1 KB), causing the line to be chopped, repeated, and never executed; the first prompt then landed in the shell. This session replaced terminal typing with a self-deleting launch script (tools and prompt passed as arguments), reducing typed input to a single short `bash <script>` line. Atomic notification claim files now prevent race conditions when multiple Cursor windows attempt simultaneous launches. The extension also clears claim files older than 24 hours on startup to prevent accumulation.
+Session 1 identified and fixed the real CPU spike: live preview transcription running constantly (~1 core) and Whisper's temperature fallback retries (~4.6 cores on continuous audio). The fix disables live preview outside active conversations/dictation and removes retry logic, capping Whisper to 2 threads. This session verified the fix didn't regress wake-word accuracy (48/48) and confirmed the existing voice agent already handles the user's YouTube request ('open youtube and play the album frank ocean but it's house mix') without modification—three real runs each opened the correct video in ~4.4 seconds via web search. No code changes were needed for part 2.
 
 ## Accomplishments
-- [x] Replaced terminal typing of full launch command with self-deleting script delivery
-- [x] Implemented atomic notification claim mechanism to prevent duplicate session launches
-- [x] Added automatic cleanup of stale notification claim files (>24 hours old)
-- [x] Created test_launch_script.py to verify launch script behavior
-- [x] Verified all 825 tests pass after changes
-- [x] Committed and pushed fix with extension auto-installation
+- [x] Disabled live preview transcription outside active voice conversations, push-to-talk, and dictation
+- [x] Removed Whisper temperature fallback retries and capped Whisper to 2 CPU threads
+- [x] Verified wake-word accuracy at 48/48 (maintained from 47/48 before CPU fix)
+- [x] Tested voice agent's YouTube search and playback end-to-end; confirmed it works without modification
+- [x] Committed CPU fix as a5ff9fc with detailed explanation of changes
 
 ## Next Actions
-1. Test wake-word detection with 'askr' command and verify Terminal output captures transcriptions correctly
-   *Why: Wake word detection is the entry point for voice-driven session launches; needs validation that sentences like 'I will use macOS' and 'Did you pick that up?' are being transcribed and routed properly*
-2. Debug any missed wake-word detections and tune Whisper/calibration if needed
-   *Why: Reliability of voice activation is critical for the always-on listening feature; gaps in detection will break the user experience*
+1. Measure actual CPU usage with a video or music playing in the background to confirm the fix reduced load from 2–5 cores to near-idle
+   *Why: Benchmarks were synthetic; real-world verification with continuous background audio will confirm the fix is effective in daily use*
+2. Run `askr ide install` once manually, then reload each Cursor window to apply the extension update uniformly
+   *Why: First install requires manual per-window reload; subsequent installs will broadcast and reload automatically*
+3. Re-add the UX rule to grid's CLAUDE.md once the extension is reinstalled: 'When designing UX solutions, examine real UI components and screenshots before proposing concepts; do not invent UI details from code skimming' with --scope project --project ~/Desktop/grid
+   *Why: User kept this rule and needs it restored after the extension reinstall*
+4. Optional: add spoken confirmation to voice agent when opening YouTube (e.g., 'Playing Frank Ocean but it's House Music') if the user wants feedback
+   *Why: Current agent opens silently; confirmation would improve UX but is not required*
 
 ## Decisions
-- Launch scripts are self-deleting and passed as bash arguments, not typed into terminal — Terminal input buffer overflow at ~1 KB with expanded MCP tool names; script delivery avoids this limit entirely and ensures first message reaches Claude, not the shell
-- Notification claim files are atomic per-launch and cleaned up after 24 hours — Prevents race conditions when multiple Cursor windows see the same launch notification; stale files accumulate without cleanup
-- Use Haiku 4.5 for talker (not haiku-5-5 or sonnet models which return 429 over OAuth token) — Measured: haiku-4-5 works; haiku-5-5 and sonnet-5-5/4-6 return 429 over OAuth transport
-
-## Failed Approaches
-- Typing full launch command with all tools and prompt directly into terminal — macOS terminal input buffer limit (~1 KB) was exceeded by expanded MCP tool names; command was chopped, repeated, and never executed
+- Live preview transcription runs only during active voice conversations, push-to-talk, or dictation mode — Constant live preview consumed ~1 core even during silence; gating it to active interaction eliminates idle CPU overhead while preserving real-time feedback when needed
+- Whisper temperature fallback retries are disabled; Whisper is capped at 2 CPU threads — Retries on music/noise spiked to 4.6 cores; disabling them and capping threads reduces sustained CPU load from ~1 core to ~0.2 cores per spoken command, acceptable for a voice assistant
+- Voice agent uses existing web_search + open_url tools for YouTube requests; no dedicated play_youtube tool is needed — Real testing showed the agent already handles 'open youtube and play [query]' correctly in ~4.4 seconds; adding a dedicated tool would duplicate functionality
 
 ## Files In Play
-- `askr/ide/vscode-extension/main.js`
-- `askr/session/lifecycle.py`
-- `tests/test_launch_script.py`
+- `askr/voice/loop.py`
+- `askr/voice/stt.py`
+- `askr/voice/agent.py`
 
 ## Relational Files
-- `askr/cli/askr.py` (imports): Contains _install_ide_extension() called to deploy updated extension after changes
-- `askr/session/lifecycle.py` (configures): Manages session launch lifecycle; updated to use script-based delivery instead of terminal typing
-- `tests/test_launch_script.py` (tested_by): New test file verifying launch script generation and execution
+- `askr/voice/agent.py` (imports): VoiceAgent uses Whisper via stt.py and loop.py for live preview gating
+- `askr/clients/claude.py` (imported_by): VoiceAgent sends requests to Claude via this client; web_search tool is server-side

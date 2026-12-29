@@ -279,3 +279,6 @@ Cumulative cross-session log. Never overwritten — append only.
 - [2026-10-30] PreCompact hook killing sessions on compaction — Killed wrong sessions (cwd-based PID guess), killed idle sessions, killed mid-turn sessions; removed entirely
 - [2026-12-16] Typing full command line with all tools and prompt into terminal — Command exceeded macOS terminal input buffer (~1 KB) with long MCP tool names; chopped and repeated, Claude never started
 - [2026-12-18] Typing full launch command with all tools and prompt directly into terminal — macOS terminal input buffer limit (~1 KB) was exceeded by expanded MCP tool names; command was chopped, repeated, and never executed
+- [2026-12-23] Relying only on askr's pid-file registry to find Claude sessions — Sessions without askr setup (e.g. cyantist) were invisible; requests routed to the most recently active known session instead of the focused one
+- [2026-12-29] Reading typed text from bottom of terminal in new session — Claude Code always draws footer lines under input box; text was never found at the expected position
+- [2026-12-29] Reading typed text from whichever terminal the user was currently in — Could pick up another session's half-typed text; needed to read from the specific old session's terminal
